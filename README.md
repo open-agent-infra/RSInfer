@@ -109,7 +109,7 @@ RSInfer beats both stock **DeepInfer** and strengthened **DeepInfer (Local Engra
 
 **Reproducing the RSInfer Decode & AgentX curves (Figure 6(b) and Figure 7).** Set `RSINFER_MODEL` to the DS1017 checkpoint directory. From the repository root on a four-GPU host, run the commands below (the 131K prefill curve in Figure 6(a) additionally applies five operators tuned by an asynchronous kernel agent).
 
-- **(b) Decode** — [`exp/agentx-opt` at `67cbf3c`](https://github.com/open-agent-infra/RSInfer/blob/67cbf3cbfd6fc47e857855043a7136fe6ea42ce6/tests/gpu/ds1017_bench/run_rsinfer_official.sh). Run `./tests/gpu/ds1017_bench/run_rsinfer_official.sh decode --model "$RSINFER_MODEL"` to sweep all seven per-GPU concurrencies from 4 to 256.
+- **(b) Decode** — [`exp/agentx-opt`](https://github.com/open-agent-infra/RSInfer/blob/exp/agentx-opt/tests/gpu/ds1017_bench/run_rsinfer_official.sh). Run `./tests/gpu/ds1017_bench/run_rsinfer_official.sh decode --model "$RSINFER_MODEL"` to sweep all seven per-GPU concurrencies from 4 to 256. [Decode benchmark guide](https://github.com/open-agent-infra/RSInfer/blob/exp/agentx-opt/tests/gpu/ds1017_bench/README.md).
 
 ![AgentX Multi-Turn and Subagent Evaluation](doc/figures/fig7_agentx_pareto.png)
 
