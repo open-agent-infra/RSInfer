@@ -9,7 +9,7 @@
 [English](README.md) | [简体中文](README_zh.md)
 
 [![技术报告](https://img.shields.io/badge/技术报告-PDF-b31b1b.svg)](doc/RSInfer_Technical_Report.pdf)
-[![快速上手](https://img.shields.io/badge/快速上手-实操指南-0f766e.svg)](doc/quickstart.md)
+[![快速上手](https://img.shields.io/badge/快速上手-实操指南-0f766e.svg)](doc/quickstart_zh.md)
 [![TLA+ 形式化验证](https://img.shields.io/badge/变更协议-TLA%2B%20验证-1d4ed8.svg)](tests/framework/formal/README.md)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776ab.svg)](pyproject.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
@@ -108,6 +108,10 @@ RSInfer 在官方 131K YoCo Prefill 与稳态 Decode 全档位超越原版 **Dee
 
 ![DeepSeek-V4.1 官方 4xSM100 Prefill 与 Decode 扫描](doc/figures/fig6_ds1017_sweeps.png)
 
+**复现图 6(b) Decode 与图 7 AgentX 曲线。** 将 `RSINFER_MODEL` 设为 DS1017 权重目录，在四卡机器上切换到 `exp/agentx-opt` 分支，从仓库根目录运行以下命令（图 6(a) 131K Prefill 曲线额外包含由异步 Kernel Agent 深度优化的 5 个 Prefill 算子）。
+
+- **(b) Decode** — [`exp/agentx-opt`](https://github.com/open-agent-infra/RSInfer/blob/exp/agentx-opt/tests/gpu/ds1017_bench/run_rsinfer_official.sh)。运行 `./tests/gpu/ds1017_bench/run_rsinfer_official.sh decode --model "$RSINFER_MODEL"`，覆盖每卡并发 4 到 256 的全部七档。 [Decode 评测指南](https://github.com/open-agent-infra/RSInfer/blob/exp/agentx-opt/tests/gpu/ds1017_bench/README_zh.md)。
+
 ![AgentX 多轮与子 Agent 轨迹评测](doc/figures/fig7_agentx_pareto.png)
 
 | 评测项（`DeepSeek-V4.1-Flash-1017`，4×SM100 `DP4+EP4`） | RSInfer | 对比 DeepInfer | 对比 DeepInfer (Local Engram) |
@@ -146,7 +150,7 @@ RSInfer 在官方 131K YoCo Prefill 与稳态 Decode 全档位超越原版 **Dee
 
 ## 快速上手
 
-完整实操教程（含改调度策略代码热重载 + 查看日志 + 热回退完整 Demo、`sleep`/`wake` 与常见问题）请看 **[doc/quickstart.md](doc/quickstart.md)**。
+完整实操教程（含改调度策略代码热重载 + 查看日志 + 热回退完整 Demo、`sleep`/`wake` 与常见问题）请看 **[doc/quickstart_zh.md](doc/quickstart_zh.md)**。
 
 ### 1. 4×SM100 一键起停与热更新（`deploy/`）
 
@@ -183,7 +187,7 @@ ls run/rsinfer/host-a/snapshots/.run/*/log
 
 通用单机命令行（支持 `Qwen3.8-27B`、单卡与 CPU 调试）详见 [deploy/README.md](deploy/README.md)。
 
-### 2. 物理机一键基准评测（`tests/gpu/ds1017_bench/`）
+### 2. 在物理机上评测 `master` 基线（`tests/gpu/ds1017_bench/`）
 
 评测脚本会自动在临时隔离目录 `.runs/bench-*` 上施加探针、跑完自动清理，不污染 git 工作树：
 
@@ -198,7 +202,7 @@ ls run/rsinfer/host-a/snapshots/.run/*/log
 ./tests/gpu/ds1017_bench/run_agentx.sh run-rsinfer --gpus 0,1,2,3 /path/to/agentx_eval 32
 ```
 
-数据准备与完整参数见 [tests/gpu/ds1017_bench/README.md](tests/gpu/ds1017_bench/README.md)。
+数据准备与完整参数见 [tests/gpu/ds1017_bench/README_zh.md](tests/gpu/ds1017_bench/README_zh.md)。
 
 ### 3. 本地类型检查、测试与 TLA+ 形式化验证
 
@@ -254,7 +258,7 @@ master  (通用微内核底座 + Qwen3.8 / DS-V4.1 参考样例 + 共享基础�
 ### 文档索引
 
 - [doc/RSInfer_Technical_Report.pdf](doc/RSInfer_Technical_Report.pdf)：完整技术报告（架构设计、形式化验证、跨代模型演进、SM100 评测与自举缺陷分类）。
-- [doc/quickstart.md](doc/quickstart.md)：快速上手与热更新实操指南（一键启停、OpenAI API、热改代码 Demo、日志路径与评测）。
+- [doc/quickstart_zh.md](doc/quickstart_zh.md)：快速上手与热更新实操指南（一键启停、OpenAI API、热改代码 Demo、日志路径与评测）。
 - [doc/modules.html](doc/modules.html)：**设计真源**（可交互单元全景图、单元清单、边规则与场景演示）。
 - [doc/specs/](doc/specs/)：框架本体七个组件规格、变更协议、CUDA Graph、前缀缓存、MTP 与 DS1017 规格。
 - [deploy/README.md](deploy/README.md)：`deploy/rsinfer.py` 完整命令与参数参考。
