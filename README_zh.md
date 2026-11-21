@@ -107,6 +107,10 @@ RSInfer 在官方 131K YoCo Prefill 与稳态 Decode 全档位超越原版 **Dee
 
 ![DeepSeek-V4.1 官方 4xSM100 Prefill 与 Decode 扫描](doc/figures/fig6_ds1017_sweeps.png)
 
+**复现图 6(b) Decode 与图 7 AgentX 曲线。** 将 `RSINFER_MODEL` 设为 DS1017 权重目录，在四卡机器上切换到 `exp/agentx-opt` 分支，从仓库根目录运行以下命令（图 6(a) 131K Prefill 曲线额外包含由异步 Kernel Agent 深度优化的 5 个 Prefill 算子）。
+
+- **(b) Decode** — [`exp/agentx-opt` 的 `67cbf3c`](https://github.com/open-agent-infra/RSInfer/blob/67cbf3cbfd6fc47e857855043a7136fe6ea42ce6/tests/gpu/ds1017_bench/run_rsinfer_official.sh)。运行 `./tests/gpu/ds1017_bench/run_rsinfer_official.sh decode --model "$RSINFER_MODEL"`，覆盖每卡并发 4 到 256 的全部七档。
+
 ![AgentX 多轮与子 Agent 轨迹评测](doc/figures/fig7_agentx_pareto.png)
 
 | 评测项（`DeepSeek-V4.1-Flash-1017`，4×SM100 `DP4+EP4`） | RSInfer | 对比 DeepInfer | 对比 DeepInfer (Local Engram) |
@@ -182,7 +186,7 @@ ls run/rsinfer/host-a/snapshots/.run/*/log
 
 通用单机命令行（支持 `Qwen3.8-27B`、单卡与 CPU 调试）详见 [deploy/README.md](deploy/README.md)。
 
-### 2. 物理机一键基准评测（`tests/gpu/ds1017_bench/`）
+### 2. 在物理机上评测 `master` 基线（`tests/gpu/ds1017_bench/`）
 
 评测脚本会自动在临时隔离目录 `.runs/bench-*` 上施加探针、跑完自动清理，不污染 git 工作树：
 

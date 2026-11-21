@@ -107,6 +107,10 @@ RSInfer beats both stock **DeepInfer** and strengthened **DeepInfer (Local Engra
 
 ![DeepSeek-V4.1 Official 4xSM100 Sweeps](doc/figures/fig6_ds1017_sweeps.png)
 
+**Reproducing the RSInfer Decode & AgentX curves (Figure 6(b) and Figure 7).** Set `RSINFER_MODEL` to the DS1017 checkpoint directory. From the repository root on a four-GPU host, run the commands below (the 131K prefill curve in Figure 6(a) additionally applies five operators tuned by an asynchronous kernel agent).
+
+- **(b) Decode** — [`exp/agentx-opt` at `67cbf3c`](https://github.com/open-agent-infra/RSInfer/blob/67cbf3cbfd6fc47e857855043a7136fe6ea42ce6/tests/gpu/ds1017_bench/run_rsinfer_official.sh). Run `./tests/gpu/ds1017_bench/run_rsinfer_official.sh decode --model "$RSINFER_MODEL"` to sweep all seven per-GPU concurrencies from 4 to 256.
+
 ![AgentX Multi-Turn and Subagent Evaluation](doc/figures/fig7_agentx_pareto.png)
 
 | Benchmark (`DeepSeek-V4.1-Flash-1017`, 4×SM100 `DP4+EP4`) | RSInfer | vs. DeepInfer | vs. DeepInfer (Local Engram) |
@@ -182,7 +186,7 @@ ls run/rsinfer/host-a/snapshots/.run/*/log
 
 For general single-host usage (`Qwen3.8-27B`, single-GPU, or CPU debugging via `deploy/rsinfer.py`), see [deploy/README.md](deploy/README.md).
 
-### 2. Local One-Command GPU Benchmarks (`tests/gpu/ds1017_bench/`)
+### 2. Benchmarking the `master` baseline (`tests/gpu/ds1017_bench/`)
 
 Benchmark scripts automatically stage temporary probes into disposable `.runs/bench-*` directories (cleaned on exit), keeping the git working tree untouched:
 
