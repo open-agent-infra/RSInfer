@@ -110,7 +110,14 @@ RSInfer 在官方 131K YoCo Prefill 与稳态 Decode 全档位超越原版 **Dee
 
 **复现图 6(b) Decode 与图 7 AgentX 曲线。** 将 `RSINFER_MODEL` 设为 DS1017 权重目录，在四卡机器上切换到 `exp/agentx-opt` 分支，从仓库根目录运行以下命令（图 6(a) 131K Prefill 曲线额外包含由异步 Kernel Agent 深度优化的 5 个 Prefill 算子）。
 
-- **(b) Decode** — [`exp/agentx-opt`](https://github.com/open-agent-infra/RSInfer/blob/exp/agentx-opt/tests/gpu/ds1017_bench/run_rsinfer_official.sh)。运行 `./tests/gpu/ds1017_bench/run_rsinfer_official.sh decode --model "$RSINFER_MODEL"`，覆盖每卡并发 4 到 256 的全部七档。 [Decode 评测指南](https://github.com/open-agent-infra/RSInfer/blob/exp/agentx-opt/tests/gpu/ds1017_bench/README_zh.md)。
+**(b) Decode** · `exp/agentx-opt`
+
+默认覆盖每卡并发从 4 到 256 的全部七档。 [评测指南](https://github.com/open-agent-infra/RSInfer/blob/exp/agentx-opt/tests/gpu/ds1017_bench/README_zh.md)
+
+```bash
+git switch exp/agentx-opt
+./tests/gpu/ds1017_bench/run_rsinfer_official.sh decode --model "$RSINFER_MODEL"
+```
 
 ![AgentX 多轮与子 Agent 轨迹评测](doc/figures/fig7_agentx_pareto.png)
 
