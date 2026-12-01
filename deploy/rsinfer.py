@@ -31,6 +31,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -43,13 +44,17 @@ from typing import TYPE_CHECKING, Any
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO), str(REPO / "engine")]
 
-from deploy.models import ds1017, qwen38  # noqa: E402
 from deploy.models.hf import cut, read_config  # noqa: E402
+from deploy.pkg.cli import register_pkg_subparser  # noqa: E402
+from deploy.pkg.env import probe_environment  # noqa: E402
+from deploy.pkg.manifest import discover_packages  # noqa: E402
+from deploy.pkg.recipes import RecipeEntry, discover_recipes, recipe_for_config  # noqa: E402
+from deploy.pkg.resolver import resolve_packages  # noqa: E402
+from deploy.pkg.workspace import assemble_workspace, default_registry_roots, read_lockfile  # noqa: E402
 
 if TYPE_CHECKING:
     from core.common.ids import UnitId
 
-RECIPES: tuple[types.ModuleType, ...] = (qwen38, ds1017)
 HOST = "host-a"
 SCHED = {"host": HOST, "role": "sched", "index": 0}
 SPEC_ALGORITHMS = {"EAGLE": "eagle", "NEXTN": "eagle"}
@@ -59,16 +64,29 @@ DEFAULT_RUN = Path("run/rsinfer")
 ENGINE_FILE = "engine.json"
 
 
-def recipe_for(cfg: dict[str, Any]) -> types.ModuleType:
-    for recipe in RECIPES:
-        if recipe.matches(cfg):
-            return recipe
-    kinds = cfg.get("architectures") or cfg.get("model_type")
-    raise SystemExit(f"no recipe in deploy/models/ serves {kinds}: known are {[r.NAME for r in RECIPES]}")
+def _add_package_units_to_sys_path(source: Path) -> None:
+    """Ensure ``source/engine`` (or monorepo package unit roots) are importable by recipes."""
+    eng = str(source.resolve() / "engine")
+    if eng not in sys.path:
+        sys.path.insert(0, eng)
+    if source.resolve() == REPO:
+        for units_dir in sorted((REPO / "packages").glob("*/*/units")):
+            s = str(units_dir)
+            if s not in sys.path:
+                sys.path.append(s)
 
 
-def env() -> dict[str, str]:
-    return {**os.environ, "PYTHONPATH": str(REPO / "engine")}
+def _installed_recipes(workspace: Path | None = None) -> list[RecipeEntry]:
+    return discover_recipes(workspace=workspace, repo_root=REPO)
+
+
+def recipe_for(cfg: dict[str, Any], *, workspace: Path | None = None) -> RecipeEntry:
+    return recipe_for_config(cfg, _installed_recipes(workspace), repo_root=REPO)
+
+
+def env(source: Path | None = None) -> dict[str, str]:
+    eng = str((source or REPO).resolve() / "engine")
+    return {**os.environ, "PYTHONPATH": eng}
 
 
 def worker_units(source: Path, recipe: types.ModuleType) -> list[UnitId]:
@@ -76,8 +94,48 @@ def worker_units(source: Path, recipe: types.ModuleType) -> list[UnitId]:
     another family runs stay out (two model units would both provide model@1)."""
     from core.sourcetree import read_tree
 
-    others = frozenset().union(*(r.WORKER_ONLY for r in RECIPES if r is not recipe))
-    return [u for u in read_tree(source.resolve() / "engine").role_units(None, "worker") if u not in others]
+    all_recipes = [r.module for r in _installed_recipes(workspace=source)]
+    others = frozenset().union(*(getattr(r, "WORKER_ONLY", frozenset()) for r in all_recipes if r.NAME != recipe.NAME))
+    excluded = others.difference(getattr(recipe, "WORKER_ONLY", frozenset()))
+    return [u for u in read_tree(source.resolve() / "engine").role_units(None, "worker") if u not in excluded]
+
+
+def _ensure_source_workspace(
+    args: argparse.Namespace,
+    *,
+    requested_packages: list[str],
+    run: Path,
+    device: str = "cpu",
+) -> Path:
+    """Resolve the engine ``--source`` directory.
+
+    If ``--workspace`` is given (or ``--source`` already contains an assembled ``rsinfer.lock.toml``
+    or model units), return it directly. When running directly against the lean monorepo root,
+    automatically resolve and assemble ``<run>/workspace/engine/`` for the requested packages.
+    """
+    ws_opt: Path | None = getattr(args, "workspace", None)
+    if ws_opt is not None:
+        ws = ws_opt.resolve()
+        if not (ws / "engine" / "framework.toml").is_file():
+            raise SystemExit(
+                f"workspace {ws} is not initialized: run `rsinfer pkg init --workspace {ws}` "
+                f"and `rsinfer pkg install ... --workspace {ws}`"
+            )
+        return ws
+
+    src = Path(args.source).resolve()
+    if read_lockfile(src) is not None or (src != REPO and (src / "engine").is_dir()):
+        return src
+
+    # Monorepo direct mode: assemble a runnable workspace under <run>/workspace.
+    profile = probe_environment(device=device)
+    reg = discover_packages(default_registry_roots(REPO))
+    res = resolve_packages(requested_packages, reg, profile, include_recommends=True)
+    if not res.ok:
+        raise SystemExit("failed to assemble workspace from packages/: " + "; ".join(res.errors))
+    assembled = run / "workspace"
+    assemble_workspace(assembled, REPO, res.packages, profile, mode="symlink", requested=requested_packages)
+    return assembled
 
 
 # ------------------------------------------------------------------ the run directory
@@ -197,33 +255,108 @@ def worker(rank: int) -> dict[str, Any]:
     return {**WORKER, "index": rank}
 
 
-def hicache_config(args: argparse.Namespace) -> dict[str, Any]:
-    """``--hicache-*``. The shared store sits under host memory: without ``--hicache-size`` there is
-    neither, so asking for one alone is an error rather than a cache silently off."""
-    if args.hicache_size < 0:
-        raise SystemExit(f"--hicache-size {args.hicache_size}: GiB of host memory, 0 for none")
-    if args.hicache_storage_backend and args.hicache_size <= 0:
-        raise SystemExit(f"--hicache-storage-backend {args.hicache_storage_backend} needs --hicache-size: the shared "
-                         "store is read and written through host memory")
-    if args.hicache_storage_backend == "mooncake" and not args.hicache_mooncake_master:
-        raise SystemExit("--hicache-storage-backend mooncake needs --hicache-mooncake-master host:port")
-    return {"hicache.capacity_bytes": int(args.hicache_size * 2**30),
-            "hicache.storage": args.hicache_storage_backend or "",
-            "hicache.mooncake_master": args.hicache_mooncake_master}
-
-
 def parse_set(items: list[str]) -> dict[str, Any]:
     """``KEY=VALUE`` pairs; a value that parses as JSON is taken as such, else as a string."""
+    from core.context.config import canonical_config_key
+
     out: dict[str, Any] = {}
     for item in items:
         key, sep, raw = item.partition("=")
         if not sep or not key:
             raise SystemExit(f"--set {item!r}: KEY=VALUE expected")
+        key = canonical_config_key(key)
         try:
             out[key] = json.loads(raw)
         except json.JSONDecodeError:
             out[key] = raw
     return out
+
+
+def _hicache_config(args: argparse.Namespace, recipe: types.ModuleType, ranks: int) -> dict[str, Any]:
+    if args.hicache_size < 0:
+        raise SystemExit("--rcache-size / --hicache-size must be nonnegative")
+    if not args.enable_hierarchical_cache and args.hicache_size == 0:
+        return {}
+    if args.disable_radix_cache:
+        raise SystemExit("RCache requires the prefix cache: remove --disable-radix-cache")
+    gib = args.hicache_size if args.hicache_size > 0 else 32.0
+    capacity_bytes = int(gib * (1 << 30))
+    span = max(16, 2 * ranks)
+    explicit_base = int(getattr(args, "hicache_port_base", 0) or 0)
+    if explicit_base > 0:
+        if explicit_base + span > 65535:
+            raise SystemExit(f"--hicache-port-base {explicit_base} leaves no room for {ranks} rank(s)")
+        worker_base = explicit_base
+    else:
+        worker_base = 20000 + ((args.port * span) % (45000 - span))
+    peer_base = worker_base + max(8, ranks)
+    peer_host = "127.0.0.1" if args.host in ("127.0.0.1", "localhost", "::1") else "0.0.0.0"
+    workers = [f"tcp://127.0.0.1:{worker_base + rank}" for rank in range(ranks)]
+    return {
+        "hicache.capacity_bytes": capacity_bytes,
+        "hicache.direct_pinned_bytes": capacity_bytes,
+        "hicache.direct_slot_ratio": 0.45,
+        "hicache.namespace": f"{args.served_model_name or recipe.SERVED_NAME}/{'tp1' if ranks == 1 else f'dp{ranks}'}",
+        "hicache.worker_endpoints": workers,
+        "hicache.worker_connect_endpoints": workers,
+        "hicache.peer_bind_endpoints": [f"tcp://{peer_host}:{peer_base + rank}" for rank in range(ranks)],
+    }
+
+
+def _pd_config(args: argparse.Namespace, ranks: int) -> tuple[dict[str, Any], dict[str, str]]:
+    role = str(getattr(args, "pd_role", "none") or "none")
+    if role == "none":
+        return {}, {}
+    cuda = args.device == "cuda"
+    transport = str(getattr(args, "pd_transport", "") or ("mooncake" if cuda else "zmq"))
+    span = max(16, 2 * ranks)
+    half = max(8, ranks)
+    explicit_ctrl = int(getattr(args, "pd_control_port", 0) or 0)
+    explicit_peer = int(getattr(args, "pd_peer_port", 0) or 0)
+    if explicit_ctrl > 0:
+        if explicit_ctrl + ranks > 65535:
+            raise SystemExit(f"--pd-control-port {explicit_ctrl} leaves no room for {ranks} rank(s)")
+        ctrl_base = explicit_ctrl
+    else:
+        ctrl_base = 25000 + (((args.port - 8000) * span) % (30000 - span))
+    if explicit_peer > 0:
+        if explicit_peer + ranks > 65535:
+            raise SystemExit(f"--pd-peer-port {explicit_peer} leaves no room for {ranks} rank(s)")
+        peer_base = explicit_peer
+    else:
+        peer_base = ctrl_base + half
+    adv_host = str(getattr(args, "pd_advertise_host", "") or "")
+    bind_host = (
+        "127.0.0.1"
+        if (not adv_host or adv_host in ("127.0.0.1", "localhost", "::1"))
+        and args.host in ("127.0.0.1", "localhost", "::1")
+        else "0.0.0.0"
+    )
+    if not adv_host:
+        adv_host = "127.0.0.1" if bind_host == "127.0.0.1" else socket.gethostbyname(socket.gethostname())
+    ctrl_eps = [f"tcp://127.0.0.1:{ctrl_base + rank}" for rank in range(ranks)]
+    peer_bind_eps = [f"tcp://{bind_host}:{peer_base + rank}" for rank in range(ranks)]
+    peer_adv_eps = [f"tcp://{adv_host}:{peer_base + rank}" for rank in range(ranks)]
+    cfg: dict[str, Any] = {
+        "pd.enabled": True,
+        "pd.transport": transport,
+        "pd.control_endpoints": ctrl_eps,
+        "pd.worker_connect_endpoints": ctrl_eps,
+        "pd.peer_bind_endpoints": peer_bind_eps,
+        "pd.peer_advertise_endpoints": peer_adv_eps,
+        "pd.role": role,
+        "frontend.pd_role": role,
+        "frontend.pd_status_endpoints": ctrl_eps,
+    }
+    if getattr(args, "pd_mooncake_device", ""):
+        cfg["pd.mooncake_device"] = str(args.pd_mooncake_device)
+    if getattr(args, "pd_mooncake_local_hostname", ""):
+        cfg["pd.mooncake_local_hostname"] = str(args.pd_mooncake_local_hostname)
+    worker_env: dict[str, str] = {}
+    if cuda and transport == "mooncake":
+        # CUDA VMM (expandable_segments:True) causes nvidia_peermem ibv_reg_mr EFAULT (-202).
+        worker_env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:False"
+    return cfg, worker_env
 
 
 def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.ModuleType]:
@@ -236,7 +369,45 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
 
     model = Path(args.model).resolve()
     cfg = read_config(model)
-    recipe = recipe_for(cfg)
+    run = args.run.resolve()
+    run.mkdir(parents=True, exist_ok=True)
+    ws_opt: Path | None = getattr(args, "workspace", None)
+    recipe_ws = ws_opt.resolve() if ws_opt is not None else (
+        args.source.resolve() if read_lockfile(args.source) is not None else None
+    )
+    recipe_entry = recipe_for(cfg, workspace=recipe_ws)
+    recipe = recipe_entry.module
+    overrides = parse_set(args.set)
+    need_hicache = bool(
+        args.enable_hierarchical_cache
+        or args.hicache_size > 0
+        or int(overrides.get("hicache.capacity_bytes", 0) or 0) > 0
+    )
+    need_pd = (
+        str(getattr(args, "pd_role", "none") or "none") != "none"
+        or str(overrides.get("pd.role", "none") or "none") != "none"
+    )
+    req_pkgs = [recipe_entry.package_name]
+    if need_hicache:
+        req_pkgs.append("hicache")
+    if need_pd:
+        req_pkgs.append("pd-disagg")
+    source_ws = _ensure_source_workspace(args, requested_packages=req_pkgs, run=run, device=args.device)
+    args.source = source_ws
+    lock = read_lockfile(source_ws)
+    if lock is not None:
+        installed_names = {p.name for p in lock.packages}
+        if need_hicache and "hicache" not in installed_names:
+            raise SystemExit(
+                f"HiCache requires the 'hicache' package: install with "
+                f"`python deploy/rsinfer.py pkg install hicache --workspace {source_ws}`"
+            )
+        if need_pd and "pd-disagg" not in installed_names:
+            raise SystemExit(
+                f"PD disaggregation requires the 'pd-disagg' package: install with "
+                f"`python deploy/rsinfer.py pkg install pd-disagg --workspace {source_ws}`"
+            )
+    _add_package_units_to_sys_path(source_ws)
     args.page_size = args.page_size or recipe.PAGE_SIZE
     workers = worker_units(args.source, recipe)
     if args.layers:
@@ -246,8 +417,6 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         print(f"no *.safetensors in {weights}: dummy weights", file=sys.stderr)
         weights = ""
     args.dummy = not weights
-    run = args.run.resolve()
-    run.mkdir(parents=True, exist_ok=True)
     cuda = args.device == "cuda"
     host = HostId(HOST)
     graphs = cuda and args.cuda_graph != "off"
@@ -255,6 +424,9 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
     # they also share the model between them (expert parallel) is the model family's (its recipe).
     args.rank_gpus = rank_gpus(args)
     ranks = len(args.rank_gpus)
+    pd_cfg, pd_worker_env = _pd_config(args, ranks)
+    worker_env = dict(getattr(recipe, "WORKER_ENV", {})) if cuda else {}
+    worker_env.update(pd_worker_env)
     topology = Topology(
         hosts=[HostSpec(host, args.control_host, str(run / HOST / "snapshots"))],
         mesh=Mesh({"tp": 1} if ranks == 1 else {"dp": ranks}),
@@ -262,26 +434,25 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         roles=[RoleSpec("frontend", [], hosts=[host]), RoleSpec("sched", [], hosts=[host], leads_epochs=True),
                RoleSpec("worker", workers, per_rank=True, platform="cuda_graph" if graphs else "torch_eager",
                         platform_options={"cuda": 1} if cuda else {},
-                        env=dict(getattr(recipe, "WORKER_ENV", {})) if cuda else {})])
+                        env=worker_env)])
+    tokenizer_path = overrides.get("frontend.tokenizer_path", str((args.tokenizer or model).resolve()))
     config: dict[str, Any] = {
         # frontend
         "frontend.model": args.served_model_name or recipe.SERVED_NAME,
-        "frontend.tokenizer_path": str((args.tokenizer or model).resolve()), "frontend.model_path": str(model),
+        "frontend.tokenizer_path": tokenizer_path, "frontend.model_path": str(model),
         "frontend.http_bind": args.host, "frontend.http_port": args.port, "frontend.scheduler": SCHED,
-        "frontend.response_timeout_s": float(args.timeout),
+        "frontend.max_tokens": args.max_context, "frontend.response_timeout_s": float(args.timeout),
         # scheduler host
         "sched.workers": [worker(rank) for rank in range(ranks)], "sched.domains": ranks,
         "sched.frontend_host": HOST, "sched.max_batch": args.max_rows,
         "sched.token_budget": args.token_budget, "sched.overlap": args.overlap,
         "alloc.radix_cache": not args.disable_radix_cache,
-        # the prefix cache's host and shared tiers
-        **hicache_config(args),
         # speculation (doc/specs/mtp.md), SGLang's flags
         "spec.algorithm": SPEC_ALGORITHMS[args.speculative_algorithm.upper()] if args.speculative_algorithm else "",
         "spec.num_steps": args.speculative_num_steps, "spec.eagle_topk": args.speculative_eagle_topk,
         "spec.num_draft_tokens": args.speculative_num_draft_tokens,
         # worker
-        "worker.scheduler": SCHED, "weights.path": weights,
+        "worker.scheduler": SCHED, "weights.path": weights, "grammar.tokenizer_path": tokenizer_path,
         "state.kv.page_size": args.page_size, "state.kv.dtype": args.kv_dtype,
         "batch.max_rows": args.max_rows, "batch.max_context_len": args.max_context,
         # Workers on one card (--ranks) share its part between them.
@@ -289,9 +460,21 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         "holder.max_slots": args.max_slots, "holder.cpu_bytes": args.cpu_bytes,
         "plan.cuda_graph": args.cuda_graph, "plan.graph_buckets": args.graph_buckets,
         "plan.graph_memory_bytes": args.graph_memory_bytes,
+        **_hicache_config(args, recipe, ranks),
+        **pd_cfg,
         **recipe.config(args, cfg, model),
-        **parse_set(args.set),
+        **overrides,
     }
+    if int(config.get("hicache.capacity_bytes", 0)) > 0:
+        state_kinds = {(s["kind"], s["lifetime"]) for s in config.get("alloc.states", ())}
+        if state_kinds not in (
+            {("kv.paged", "request"), ("gdn.slots", "slot")},
+            {("kv.paged", "request"), ("swa.slots", "slot")},
+        ):
+            raise SystemExit(
+                "HiCache currently supports hybrid models declaring kv.paged with gdn.slots or swa.slots; "
+                f"got {sorted(state_kinds)}"
+            )
     topo_file, config_file = run / "topology.json", run / "config.json"
     topo_file.write_bytes(msgspec.json.encode(topology))
     config_file.write_text(json.dumps(config, indent=1))
@@ -304,11 +487,14 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
 
 def serve_command(args: argparse.Namespace, topo: Path, config: Path, tunables: dict[str, float]) -> list[str]:
     graphs = args.device == "cuda" and args.cuda_graph != "off"
+    proc_tunables = dict(args.proc_tunables)
+    if 16 * args.max_context > (4 << 20) and "ipc.shm_capacity" not in proc_tunables:
+        proc_tunables["ipc.shm_capacity"] = 16 * args.max_context
     return [sys.executable, "-m", "core.control", "serve", "--source", str(args.source.resolve()), "--topology", str(topo),
             "--state-dir", str(args.run.resolve() / "control"), "--host", HOST, "--bind", args.control_host,
             "--config", str(config), "--spawn-agents", "--platform",
             json.dumps({"name": "cuda_graph" if graphs else "torch_eager"}), "--tunables", json.dumps(tunables),
-            "--proc-tunables", json.dumps(args.proc_tunables)]
+            "--proc-tunables", json.dumps(proc_tunables)]
 
 
 def reachable(host: str) -> str:
@@ -328,6 +514,109 @@ def _stop_with_parent() -> None:
         import ctypes
 
         ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+
+
+def cmd_pd_router(args: argparse.Namespace) -> int:
+    """Start the zero-GPU RSInfer Cluster PD Router Engine (``state.pd_registry`` + ``policy.pd_route``
+    + ``policy.pd_plan`` + ``pd.router``), supporting live ``control apply`` hot-reload."""
+    import msgspec
+
+    from core.change.config import ChangeTunables
+    from core.common.ids import HostId
+    from core.supervisor import HostSpec, Mesh, RankPlacement, RoleSpec, Topology
+
+    run = args.run.resolve()
+    running, procs = engine_processes(run)
+    if running is not None:
+        raise SystemExit(f"an engine already runs in {run} (process {running}): rsinfer stop --run {args.run}")
+    if procs:
+        raise SystemExit(f"processes {procs} of an earlier engine in {run} are still running: stop them first")
+    run.mkdir(parents=True, exist_ok=True)
+    args.source = _ensure_source_workspace(args, requested_packages=["pd-disagg"], run=run, device="cpu")
+    host = HostId(HOST)
+    topology = Topology(
+        hosts=[HostSpec(host, args.control_host, str(run / HOST / "snapshots"))],
+        mesh=Mesh({"tp": 1}),
+        placement=[RankPlacement(0, host, 0)],
+        roles=[RoleSpec("router", [], hosts=[host], per_rank=False, platform="fake")],
+    )
+    workers: list[dict[str, Any]] = []
+    for spec in args.worker:
+        # Format: id=http://host:port[,w_p,w_d[,kv_events_ep[,kv_replay_ep]]]
+        wid, sep, rest = spec.partition("=")
+        if not sep or not wid:
+            raise SystemExit(f"--worker {spec!r}: expected ID=HTTP_URL[,W_P,W_D[,KV_PUB[,KV_REPLAY]]]")
+        parts = rest.split(",")
+        entry: dict[str, Any] = {
+            "worker_id": wid,
+            "http_url": parts[0],
+            "w_p": float(parts[1]) if len(parts) > 1 and parts[1] else 1.0,
+            "w_d": float(parts[2]) if len(parts) > 2 and parts[2] else 0.0,
+        }
+        if len(parts) > 3 and parts[3]:
+            entry["kv_events_endpoint"] = parts[3]
+        if len(parts) > 4 and parts[4]:
+            entry["kv_replay_endpoint"] = parts[4]
+        workers.append(entry)
+    config: dict[str, Any] = {
+        "pd.router.http_bind": args.host,
+        "pd.router.http_port": args.port,
+        "pd.router.model": args.model,
+        "pd.router.page_size": args.page_size,
+        "pd.router.namespace": args.namespace,
+        "pd.router.initial_workers": workers,
+        **parse_set(args.set),
+    }
+    topo_file, config_file = run / "topology.json", run / "config.json"
+    topo_file.write_bytes(msgspec.json.encode(topology))
+    config_file.write_text(json.dumps(config, indent=1))
+    tunables = {
+        "supervisor.checkin_timeout_s": float(args.timeout),
+        "change.prepare_timeout_s": float(args.timeout),
+        "change.execute_timeout_s": max(float(args.timeout), ChangeTunables().execute_timeout_s),
+    }
+    command = [
+        sys.executable, "-m", "core.control", "serve",
+        "--source", str(args.source.resolve()),
+        "--topology", str(topo_file),
+        "--state-dir", str(run / "control"),
+        "--host", HOST,
+        "--bind", args.control_host,
+        "--config", str(config_file),
+        "--spawn-agents",
+        "--platform", json.dumps({"name": "fake"}),
+        "--tunables", json.dumps(tunables),
+    ]
+    if args.dry_run:
+        print(" ".join(command))
+        return 0
+    control = run / "control" / "control.json"
+    control.unlink(missing_ok=True)
+    if args.detach:
+        log = open(run / "engine.log", "ab")  # noqa: SIM115
+        proc = subprocess.Popen(command, env=env(args.source), start_new_session=True, stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=log)
+    else:
+        proc = subprocess.Popen(command, env=env(args.source), start_new_session=True, preexec_fn=_stop_with_parent)
+        signal.signal(signal.SIGINT, lambda *_: proc.send_signal(signal.SIGTERM))
+        signal.signal(signal.SIGTERM, lambda *_: proc.send_signal(signal.SIGTERM))
+    url = f"http://{reachable(args.host)}:{args.port}"
+    record = {"pid": proc.pid, "url": url, "served_model_name": args.model, "source": str(args.source.resolve()),
+              "detached": bool(args.detach), "started": time.time(), "role": "pd-router"}
+    (run / ENGINE_FILE).write_text(json.dumps(record, indent=1))
+    while proc.poll() is None and not control.exists():
+        time.sleep(0.2)
+    if control.exists():
+        ready = json.loads(control.read_text())
+        ok = isinstance(ready["result"], dict) and ready["result"].get("status") == "committed"
+        (run / ENGINE_FILE).write_text(json.dumps({**record, "control": ready["control"]}, indent=1))
+        print(f"pd-router {'up' if ok else 'failed'}: {url} (control {ready['control']})", file=sys.stderr, flush=True)
+        if args.detach:
+            return 0 if ok else 1
+    elif args.detach:
+        print(f"pd-router exited with {proc.returncode}: see {run / 'engine.log'}", file=sys.stderr)
+        return 1
+    return proc.wait()
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -351,10 +640,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
     log = None
     if args.detach:
         log = open(run / "engine.log", "ab")  # noqa: SIM115 - the engine writes to it after this command left
-        proc = subprocess.Popen(command, env=env(), start_new_session=True, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(command, env=env(args.source), start_new_session=True, stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=log)
     else:
-        proc = subprocess.Popen(command, env=env(), start_new_session=True, preexec_fn=_stop_with_parent)
+        proc = subprocess.Popen(command, env=env(args.source), start_new_session=True, preexec_fn=_stop_with_parent)
         signal.signal(signal.SIGINT, lambda *_: proc.send_signal(signal.SIGTERM))
         signal.signal(signal.SIGTERM, lambda *_: proc.send_signal(signal.SIGTERM))
     url = f"http://{reachable(args.host)}:{args.port}"
@@ -506,7 +795,10 @@ def changed_topology(run: Path, rest: list[str]) -> tuple[Path | None, Path | No
     commits = rest[0] == "apply" and not given.dry_run
     if given.topology is not None:
         return None, given.topology.resolve(), commits
-    recipe = next((r for r in RECIPES if r.NAME == engine_record(run).get("recipe")), None)
+    recipe_name = engine_record(run).get("recipe")
+    recipe = next((r.module for r in _installed_recipes(given.source) if r.module.NAME == recipe_name), None)
+    if recipe is None:
+        recipe = next((r.module for r in _installed_recipes() if r.module.NAME == recipe_name), None)
     topology = running_topology(run) if recipe is not None and given.source is not None else None
     if topology is None or recipe is None or given.source is None or not (given.source / "engine").is_dir():
         return None, None, False
@@ -520,6 +812,89 @@ def changed_topology(run: Path, rest: list[str]) -> tuple[Path | None, Path | No
     return changed, changed, commits
 
 
+def _rewrite_monorepo_source(run: Path, rest: list[str]) -> tuple[list[str], Path | None]:
+    """If ``control check|apply --source <REPO>`` targets the bare monorepo while the running
+    engine uses a workspace with ``rsinfer.lock.toml``, assemble from ``packages/`` while preserving
+    any externally adapted builds locked in ``ws``.
+
+    Holds ``workspace_lock(ws)`` across the full ``read_lockfile -> resolve -> assemble`` sequence
+    so concurrent ``pkg install`` operations cannot be overwritten. For ``check`` or
+    ``apply --dry-run``, assembles into a disposable preview directory with ``preserve_from=ws`` so
+    preview and real apply evaluate the exact same candidate tree without mutating ``ws``.
+    """
+    import tempfile
+
+    from deploy.pkg.manifest import discover_variants, load_package
+    from deploy.pkg.workspace import workspace_lock
+
+    if not rest or rest[0] not in ("check", "apply"):
+        return rest, None
+    rec_src = engine_record(run).get("source")
+    if not rec_src:
+        return rest, None
+    ws = Path(str(rec_src)).resolve()
+    if not ws.is_dir():
+        return rest, None
+    is_preview = rest[0] == "check" or "--dry-run" in rest
+    out = list(rest)
+    preview_dir: Path | None = None
+    repo_pkgs_root = (REPO / "packages").resolve()
+    for i, tok in enumerate(out):
+        if tok == "--source" and i + 1 < len(out):
+            given = Path(out[i + 1]).resolve()
+            if given == REPO:
+                with workspace_lock(ws):
+                    lock = read_lockfile(ws)
+                    if lock is None:
+                        return rest, None
+                    # Preserve any locked package whose source came from outside REPO/packages
+                    # (e.g. a locally adapted SM103 or custom policy build), while refreshing built-in
+                    # monorepo packages from REPO/packages.
+                    variants: dict[str, list[Any]] = {}
+                    for lp in lock.packages:
+                        src = lp.source_root.resolve() if lp.source_root is not None else lp.root.resolve()
+                        is_builtin = src.is_relative_to(repo_pkgs_root)
+                        if not is_builtin and (lp.root / "package.toml").is_file():
+                            variants.setdefault(lp.name, []).append(load_package(lp.root))
+                    for name, items in discover_variants(default_registry_roots(REPO)).items():
+                        seen = {p.root for p in variants.get(name, ())}
+                        for item in items:
+                            if item.root not in seen:
+                                variants.setdefault(name, []).append(item)
+                    res = resolve_packages(
+                        lock.requested,
+                        {k: tuple(v) for k, v in variants.items()},
+                        lock.profile,
+                        include_recommends=True,
+                    )
+                    if res.ok:
+                        if is_preview:
+                            run.mkdir(parents=True, exist_ok=True)
+                            preview_dir = Path(tempfile.mkdtemp(prefix=".preview-ws-", dir=str(run)))
+                            assemble_workspace(
+                                preview_dir,
+                                REPO,
+                                res.packages,
+                                lock.profile,
+                                mode="symlink",
+                                requested=lock.requested,
+                                preserve_from=ws,
+                            )
+                            out[i + 1] = str(preview_dir)
+                        else:
+                            assemble_workspace(
+                                ws,
+                                REPO,
+                                res.packages,
+                                lock.profile,
+                                mode=lock.mode,
+                                requested=lock.requested,
+                            )
+                            out[i + 1] = str(ws)
+            break
+    return out, preview_dir
+
+
 def cmd_control(args: argparse.Namespace) -> int:
     from core.control.client import main as client
 
@@ -527,6 +902,9 @@ def cmd_control(args: argparse.Namespace) -> int:
     if rest and rest[0] == "--":
         rest = rest[1:]
     run = args.run.resolve()
+    preview_dir: Path | None = None
+    if not args.control:
+        rest, preview_dir = _rewrite_monorepo_source(run, rest)
     # An engine named by its address alone has no run directory to tell its topology by.
     added, carried, commits = (None, None, False) if args.control else changed_topology(run, rest)
     try:
@@ -539,6 +917,8 @@ def cmd_control(args: argparse.Namespace) -> int:
     finally:
         if added is not None:
             added.unlink(missing_ok=True)
+        if preview_dir is not None:
+            shutil.rmtree(preview_dir, ignore_errors=True)
 
 
 def cmd_sleep(args: argparse.Namespace, asleep: bool) -> int:
@@ -565,7 +945,7 @@ def _target(args: argparse.Namespace) -> tuple[str, str]:
             with urllib.request.urlopen(url.rstrip("/") + "/v1/models", timeout=10) as r:
                 name = json.loads(r.read())["data"][0]["id"]
         except (urllib.error.URLError, OSError, KeyError, IndexError):
-            name = qwen38.SERVED_NAME
+            name = "default"
     return url.rstrip("/"), str(name)
 
 
@@ -601,7 +981,9 @@ def cmd_chat(args: argparse.Namespace, completion: bool) -> int:
 
 
 def cmd_checkpoint(args: argparse.Namespace) -> int:
-    return recipe_for(read_config(args.config.resolve())).checkpoint(args)
+    ws: Path | None = getattr(args, "workspace", None)
+    _add_package_units_to_sys_path(ws if ws is not None else REPO)
+    return recipe_for(read_config(args.config.resolve()), workspace=ws).module.checkpoint(args)
 
 
 # ------------------------------------------------------------------ the command line
@@ -611,7 +993,7 @@ def _run_option(p: argparse.ArgumentParser) -> None:
     p.add_argument("--run", type=Path, default=DEFAULT_RUN, help=f"the engine's run directory (default {DEFAULT_RUN})")
 
 
-def _serve_options(s: argparse.ArgumentParser) -> None:
+def _serve_options(s: argparse.ArgumentParser, *, workspace: Path | None = None) -> None:
     s.add_argument("model", nargs="?", help="Hugging Face model directory (config.json, tokenizer, *.safetensors)")
     s.add_argument("--model", dest="model_option", help=argparse.SUPPRESS)
     m = s.add_argument_group("model")
@@ -622,8 +1004,8 @@ def _serve_options(s: argparse.ArgumentParser) -> None:
     m.add_argument("--dtype", choices=("bf16", "f32"), default="bf16")
     m.add_argument("--served-model-name", "--name", dest="served_model_name",
                    help="the model name the frontend answers with (default: the recipe's)")
-    for recipe in RECIPES:
-        recipe.add_arguments(s.add_argument_group(f"{recipe.NAME} models"))
+    for entry in _installed_recipes(workspace):
+        entry.module.add_arguments(s.add_argument_group(f"{entry.module.NAME} models"))
     d = s.add_argument_group("device and memory")
     d.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     d.add_argument("--gpu", type=int, help="the worker's CUDA device, by physical index (default: the first of "
@@ -653,18 +1035,34 @@ def _serve_options(s: argparse.ArgumentParser) -> None:
     sched.add_argument("--overlap", action="store_true", help="one step of overlap (sched.overlap)")
     sched.add_argument("--disable-radix-cache", action="store_true",
                        help="no prefix cache (alloc.radix_cache = false), as SGLang's flag")
-    tiers = s.add_argument_group("hierarchical prefix cache (doc/specs/2026-11-27-hicache.md; SGLang's HiCache flags)")
-    tiers.add_argument("--hicache-size", type=float, default=0.0,
-                       help="GiB of host memory per worker under the GPU prefix cache (hicache.capacity_bytes); 0 off")
-    tiers.add_argument("--hicache-storage-backend", choices=["mooncake"],
-                       help="the shared tier below host memory (hicache.storage)")
-    tiers.add_argument("--hicache-mooncake-master", default="", help="host:port of mooncake_master")
+    sched.add_argument("--enable-rcache", "--enable-hierarchical-cache", dest="enable_hierarchical_cache", action="store_true",
+                       help="CPU L2 hierarchical prefix cache (RCache / HiCache) alongside the radix cache")
+    sched.add_argument("--rcache-size", "--hicache-size", dest="hicache_size", type=float, default=0.0,
+                       help="per-worker CPU L2 cache budget in GiB (rcache.capacity_bytes); >0 enables RCache "
+                            "(32 GiB when --enable-rcache is given alone)")
+    sched.add_argument("--rcache-port-base", "--hicache-port-base", dest="hicache_port_base", type=int, default=0,
+                       help="base TCP port for RCache worker control/peer sockets (0: auto-derived from --port and rank count)")
     spec = s.add_argument_group("speculative decoding (doc/specs/mtp.md; SGLang's flags)")
     spec.add_argument("--speculative-algorithm", choices=sorted(SPEC_ALGORITHMS) + sorted(a.lower() for a in SPEC_ALGORITHMS),
                       help="the model's MTP layer drafts (spec.algorithm); off without it")
     spec.add_argument("--speculative-num-steps", type=int, default=3)
     spec.add_argument("--speculative-eagle-topk", type=int, default=1, help="only 1, a chain")
     spec.add_argument("--speculative-num-draft-tokens", type=int, default=4)
+    pd = s.add_argument_group("PD disaggregation")
+    pd.add_argument("--pd-role", choices=("none", "prefill", "decode", "symmetric"), default="none",
+                    help="PD disaggregation role for this engine instance (none disables PD)")
+    pd.add_argument("--pd-transport", choices=("mooncake", "zmq", "mock"), default="",
+                    help="Data-plane transport backend (default: mooncake on CUDA, zmq on CPU)")
+    pd.add_argument("--pd-control-port", type=int, default=0,
+                    help="Base ZMQ port for scheduler <-> worker PD control (default: derived from --port)")
+    pd.add_argument("--pd-peer-port", type=int, default=0,
+                    help="Base ZMQ port for P <-> D handshake & ZMQ fallback (default: derived from --port)")
+    pd.add_argument("--pd-advertise-host", default="",
+                    help="IP/hostname advertised to peer engines for P <-> D transfer")
+    pd.add_argument("--pd-mooncake-device", default="",
+                    help="Optional RDMA HCA device name for Mooncake (empty auto-discovers)")
+    pd.add_argument("--pd-mooncake-local-hostname", default="",
+                    help="Optional local IP/hostname for Mooncake TransferEngine")
     e = s.add_argument_group("engine")
     e.add_argument("--host", "--bind", dest="host", default="127.0.0.1",
                    help="address the frontend (HTTP) listens on, e.g. 0.0.0.0 for every interface")
@@ -673,6 +1071,8 @@ def _serve_options(s: argparse.ArgumentParser) -> None:
                         "engine's code (default: this machine only)")
     e.add_argument("--port", type=int, default=8000)
     _run_option(s)
+    e.add_argument("--workspace", "-w", type=Path, default=None,
+                   help="installed package workspace created with `rsinfer pkg init/install`")
     e.add_argument("--source", type=Path, default=REPO, help="workspace whose engine/ the engine starts from "
                    "(default: this repo); change it and apply it with control apply --source, without a restart")
     e.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
@@ -691,11 +1091,26 @@ def _engine_target(p: argparse.ArgumentParser) -> None:
     p.add_argument("--control", help="the control address (default: the run directory's engine's)")
 
 
-def parser() -> argparse.ArgumentParser:
+def _extract_workspace_from_argv(argv: list[str]) -> Path | None:
+    """Pre-scan argv for ``--workspace`` / ``-w`` / ``--source`` so model recipes load before full parsing."""
+    for flag in ("--workspace", "-w", "--source"):
+        for i, tok in enumerate(argv):
+            if tok == flag and i + 1 < len(argv):
+                p = Path(argv[i + 1])
+                if read_lockfile(p) is not None:
+                    return p
+            elif tok.startswith(f"{flag}="):
+                p = Path(tok.split("=", 1)[1])
+                if read_lockfile(p) is not None:
+                    return p
+    return None
+
+
+def parser(*, workspace: Path | None = None) -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="rsinfer", description="Run this engine on one machine, and change it while "
                                  "it runs. Every command finds its engine through a run directory (--run).")
     sub = ap.add_subparsers(dest="command", required=True, metavar="COMMAND")
-    _serve_options(sub.add_parser("serve", help="start an engine for a model"))
+    _serve_options(sub.add_parser("serve", help="start an engine for a model"), workspace=workspace)
     st = sub.add_parser("status", help="whether the run directory's engine runs, and how it is")
     _run_option(st)
     st.add_argument("--json", action="store_true", help="also the control plane's whole status")
@@ -733,6 +1148,27 @@ def parser() -> argparse.ArgumentParser:
     k.add_argument("--dtype", choices=("bf16", "f32"), default="bf16")
     k.add_argument("--device", choices=("cuda", "cpu"), default="cuda", help="where to initialize")
     k.add_argument("--seed", type=int, default=0)
+    k.add_argument("--workspace", "-w", type=Path, default=None,
+                   help="installed package workspace created with `rsinfer pkg init/install`")
+    pr = sub.add_parser("pd-router", help="start the zero-GPU RSInfer Cluster PD Router Engine")
+    pr.add_argument("--host", "--bind", dest="host", default="127.0.0.1")
+    pr.add_argument("--control-host", default="127.0.0.1")
+    pr.add_argument("--port", type=int, default=8100)
+    pr.add_argument("--model", default="", help="served model name (default: auto-detected from workers)")
+    pr.add_argument("--page-size", type=int, default=0,
+                    help="KV block page size for prefix hash indexing (0 auto-detects from worker /pd/info)")
+    pr.add_argument("--namespace", default="")
+    pr.add_argument("--worker", action="append", default=[], metavar="ID=URL[,WP,WD[,PUB[,REPLAY]]]",
+                    help="initial PD worker engine registration (may repeat)")
+    _run_option(pr)
+    pr.add_argument("--workspace", "-w", type=Path, default=None,
+                    help="installed package workspace containing pd-disagg")
+    pr.add_argument("--source", type=Path, default=REPO)
+    pr.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+    pr.add_argument("--timeout", type=int, default=60)
+    pr.add_argument("--detach", action="store_true")
+    pr.add_argument("--dry-run", action="store_true")
+    register_pkg_subparser(sub, REPO)
     return ap
 
 
@@ -755,7 +1191,9 @@ def _hoist(argv: list[str]) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
-    args = parser().parse_args(_hoist(argv))
+    hoisted = _hoist(argv)
+    ws = _extract_workspace_from_argv(hoisted)
+    args = parser(workspace=ws).parse_args(hoisted)
     match args.command:
         case "serve":
             return cmd_serve(args)
@@ -771,6 +1209,10 @@ def main(argv: list[str]) -> int:
             return cmd_chat(args, args.command == "complete")
         case "checkpoint":
             return cmd_checkpoint(args)
+        case "pd-router":
+            return cmd_pd_router(args)
+        case "pkg":
+            return int(args.func(args))
         case _:
             raise AssertionError(args.command)
 

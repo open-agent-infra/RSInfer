@@ -7,6 +7,7 @@ its record streams one I/O thread (``frontend.transport``).
 
 from __future__ import annotations
 
+import importlib
 import threading
 import time
 from typing import Any, cast
@@ -73,11 +74,27 @@ class Unit:
         io = config["frontend.io_timeout_s"]
         channel = StepChannel(ctx.instance.proc.host, tokens, directory,
                               tun=IpcTunables(rpc_timeout_s=io, close_timeout_s=io))
+        compile_tag = None
+        if config["frontend.structural_tags"]:
+            xgrammar: Any = importlib.import_module("xgrammar")
+            hf = getattr(tokenizer, "tokenizer", None)
+            if hf is None:
+                raise ValueError("Structural tags require the Hugging Face tokenizer")
+            info = xgrammar.TokenizerInfo.from_huggingface(hf, vocab_size=len(hf))
+            compiler = xgrammar.GrammarCompiler(info, max_threads=2, cache_limit_bytes=64 << 20)
+            compile_tag = compiler.compile_structural_tag
+        pd_ext = ctx.get("frontend.pd@1")
+        pd_role = pd_ext.role if pd_ext is not None else (lambda: "none")
+        pd_status_endpoints = pd_ext.status_endpoints if pd_ext is not None else (lambda: [])
         manager = FrontendManager(config["frontend.model"], tokenizer, detok, channel,
                                   lambda: str(control.identity), max_tokens=config["frontend.max_tokens"],
                                   max_requests=config["frontend.max_requests"],
                                   response_timeout_s=config["frontend.response_timeout_s"],
-                                  paused=lambda: bool(getattr(control, "paused", False)))
+                                  compile_tag=compile_tag,
+                                  paused=lambda: bool(getattr(control, "paused", False)),
+                                  pd_role=pd_role,
+                                  pd_status_endpoints=pd_status_endpoints,
+                                  min_stream_interval_ms=lambda: float(config["frontend.min_stream_interval_ms"]))
         server = Server(manager, config["frontend.http_bind"], config["frontend.http_port"],
                         config["frontend.start_timeout_s"], config["frontend.shutdown_timeout_s"])
         ctx.effect(server.start, "HTTP server and record streams")

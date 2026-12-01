@@ -1,7 +1,5 @@
 """``ledger@1``: joint admission over every state kind, from #22, or, with ``alloc.radix_cache``
-(the default, as SGLang's), the prefix cache of ``radix.py`` (doc/specs/prefix-cache.md), and with
-``hicache.capacity_bytes`` the workers' host memory and a shared store under it (``hierarchy.py``,
-doc/specs/2026-11-27-hicache.md).
+(the default, as SGLang's), the prefix cache of ``radix.py`` (doc/specs/prefix-cache.md).
 
 Each kind's ``Pool`` keeps its own ids; a request is admitted only when every kind has what it
 needs, and what one kind gave is given back at once when another refuses (§5.3). No tensors and
@@ -19,15 +17,11 @@ from typing import Any
 
 import msgspec
 
-from core.common.ids import ProcId
-from core.contracts.cache import COMMANDS, replies
 from core.contracts.ledger import Admitted, Reserved
 from core.contracts.state import StateDecl
 
-from .cache_client import CacheClient
-from .hierarchy import HierarchicalLedger
-from .pool import Pool
-from .radix import RadixLedger
+from core.state.pool import Pool
+from core.state.radix import RadixLedger
 
 
 class JointLedger:
@@ -45,6 +39,12 @@ class JointLedger:
 
     def prefill_end(self, start: int, end: int, prompt_len: int) -> int:
         return end
+
+    def kv_token_capacity(self) -> tuple[int, int] | None:
+        pool = self.pools.get("kv.paged")
+        if not self.ready or pool is None:
+            return None
+        return pool.capacity * pool.page, len(pool.free) * pool.page
 
     @property
     def align(self) -> int:
@@ -76,6 +76,27 @@ class JointLedger:
                 return None
             given[kind] = admitted.items
         return Admitted(0, given)
+
+    def admit_imported(
+        self,
+        request: int,
+        prompt_len: int,
+        tokens: int,
+        prompt_tokens: Sequence[int] = (),
+    ) -> Admitted | None:
+        del prompt_tokens
+        given: dict[str, list[int]] = {}
+        for kind, pool in self.pools.items():
+            admitted = pool.admit_imported(request, prompt_len, tokens)
+            if admitted is None:
+                self.drop_imported(request)
+                return None
+            given[kind] = admitted.items
+        return Admitted(prompt_len, given)
+
+    def drop_imported(self, request: int) -> None:
+        for pool in self.pools.values():
+            pool.drop_imported(request)
 
     def reserve(self, request: int, upto: int, step: int, speculative: bool = False) -> Reserved | None:
         """Without a cache, speculation changes nothing here: the pages up to ``upto`` are what a
@@ -124,16 +145,6 @@ class JointLedger:
     def check(self) -> list[str]:
         return [error for pool in self.pools.values() for error in pool.check()]
 
-    def poll(self) -> bool:
-        return False
-
-    def defer(self, request: int, prompt: Sequence[int]) -> bool:
-        return False
-
-    @property
-    def pending(self) -> bool:
-        return False
-
 
 def check_page_size(declarations: Sequence[StateDecl], page_size: int) -> None:
     """The ledger counts KV pages of the size the worker's store has (``state.kv.page_size``); a
@@ -156,44 +167,84 @@ class Unit:
         domains = config["sched.domains"]
         if domains < 1:
             raise ValueError(f"sched.domains = {domains} must be at least 1")
-        tiers = config["hicache.capacity_bytes"] > 0
-        if tiers and not config["alloc.radix_cache"]:
-            raise ValueError("hicache.capacity_bytes puts host memory under the GPU prefix cache: it needs "
-                             "alloc.radix_cache = true")
-        if config["hicache.backup_interval_tokens"] < 0:
-            raise ValueError(f"hicache.backup_interval_tokens = {config['hicache.backup_interval_tokens']} must be "
-                             "0 (every checkpoint) or positive")
-        workers = msgspec.convert(config["sched.workers"], list[ProcId]) if tiers else []
-        if tiers and (not workers or len(workers) % domains):
-            raise ValueError(f"sched.domains = {domains} does not divide the {len(workers)} worker(s) of sched.workers")
 
-        def ledger(domain: int) -> JointLedger | RadixLedger | HierarchicalLedger:
-            if not config["alloc.radix_cache"]:
-                return JointLedger(declarations)
-            radix = RadixLedger(declarations, track_interval=config["alloc.mamba_track_interval"],
-                                max_states_per_path=config["alloc.mamba_max_states_per_path"],
-                                replay_tokens=config["alloc.prefix_replay_tokens"])
-            if not tiers:
-                return radix
-            channels = ctx.get("proc.streams@1")
-            if channels is None:
-                raise RuntimeError("the hierarchical cache talks to the workers over proc.streams@1, which this "
-                                   "process lacks")
-            per = len(workers) // domains
-            ranks = list(range(domain * per, (domain + 1) * per))
-            client = CacheClient(ranks, [channels.writer(workers[r], COMMANDS) for r in ranks],
-                                 [channels.reader(replies(r), workers[r].host) for r in ranks],
-                                 timeout_s=config["hicache.rpc_timeout_s"])
-            return HierarchicalLedger(radix, client, namespace=config["hicache.namespace"],
-                                      min_restore_tokens=config["hicache.min_restore_tokens"],
-                                      restore_timeout_s=config["hicache.restore_timeout_s"],
-                                      probe_timeout_s=config["hicache.probe_timeout_s"],
-                                      remote=bool(config["hicache.storage"]),
-                                      probe_max_keys=config["hicache.probe_max_keys"],
-                                      backup_interval_tokens=config["hicache.backup_interval_tokens"])
+        publisher = ctx.get("events.kv@1")
+        if publisher is not None and not getattr(publisher, "enabled", False):
+            publisher = None
+
+        tier = ctx.get("ledger.tier@1")
+        tier_enabled = bool(tier is not None and getattr(tier, "enabled", False) and not config["holder.sleep"])
+        event_namespace = str(getattr(tier, "event_namespace", "")) if tier is not None else ""
+        workers_count = len(config["sched.workers"])
+        pd_ext = ctx.get("sched.pd@1")
+        decode_only = bool(pd_ext is not None and str(pd_ext.role()).strip().lower() == "decode")
+
+        def ledger(domain: int) -> Any:
+            if config["alloc.radix_cache"]:
+                if tier_enabled:
+                    assert tier is not None
+                    return tier.make_ledger(
+                        domain,
+                        declarations,
+                        domains=domains,
+                        workers_count=workers_count,
+                        radix_cache=bool(config["alloc.radix_cache"]),
+                        track_interval=config["alloc.mamba_track_interval"],
+                        max_states_per_path=config["alloc.mamba_max_states_per_path"],
+                        protect_roots=bool(config["alloc.mamba_protect_roots"]),
+                        replay_tokens=config["alloc.prefix_replay_tokens"],
+                        publisher=publisher,
+                        decode_only=decode_only,
+                    )
+                return RadixLedger(
+                    declarations,
+                    track_interval=config["alloc.mamba_track_interval"],
+                    max_states_per_path=config["alloc.mamba_max_states_per_path"],
+                    protect_roots=bool(config["alloc.mamba_protect_roots"]),
+                    replay_tokens=config["alloc.prefix_replay_tokens"],
+                    publisher=publisher,
+                    domain_rank=domain,
+                    event_namespace=event_namespace,
+                    decode_only=decode_only,
+                )
+            if tier_enabled:
+                raise ValueError("HiCache requires alloc.radix_cache")
+            return JointLedger(declarations)
 
         # One ledger per scheduling domain: a domain's ranks hold its requests' items, and what one
         # domain's prefix cache keeps is on its own ranks only.
-        ledgers = [ledger(d) for d in range(domains)]
+        ledgers: list[Any] = []
+        try:
+            for domain in range(domains):
+                ledgers.append(ledger(domain))
+        except Exception:
+            for led in ledgers:
+                close_fn = getattr(led, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            raise
+        for led in ledgers:
+            close_fn = getattr(led, "close", None)
+            if callable(close_fn):
+                ctx.effect(lambda close=close_fn: close, label="tiered ledger control clients")
+
+        def set_max_states_per_path(value: Any) -> None:
+            cap = int(value)
+            if cap == 0 or cap < -1:
+                raise ValueError("alloc.mamba_max_states_per_path must be -1 (no limit) or positive")
+            for led in ledgers:
+                setter = getattr(led, "set_max_states_per_path", None)
+                if callable(setter):
+                    setter(cap)
+
+        def set_protect_roots(value: Any) -> None:
+            flag = bool(value)
+            for led in ledgers:
+                setter = getattr(led, "set_protect_roots", None)
+                if callable(setter):
+                    setter(flag)
+
+        ctx.on_config("alloc.mamba_max_states_per_path", set_max_states_per_path)
+        ctx.on_config("alloc.mamba_protect_roots", set_protect_roots)
         ctx.provide("ledger@1", ledgers[0])
         ctx.provide("ledger.domains@1", ledgers)

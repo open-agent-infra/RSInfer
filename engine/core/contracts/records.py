@@ -32,6 +32,8 @@ class AddedRow(msgspec.Struct, frozen=True):
     """Index into the worker's persistent batch (``worker.batch``)."""
     request: int
     sampling: SamplingParams = SamplingParams()
+    output_prefix: tuple[int, ...] = ()
+    """Committed output tokens needed to restore grammar or additive penalties."""
 
 
 class RowDelta(msgspec.Struct, frozen=True):
@@ -73,8 +75,10 @@ class BatchPlan(msgspec.Struct, frozen=True):
     with no token to resolve answers ``Resync`` and runs nothing."""
     phase: Literal["prefill", "decode", "mixed"]
     bucket: int
-    """The scheduler's bucket hint (padded batch size); 0 = eager. The worker picks the plan it runs
-    itself, from those ready (stage2-contract.md §9.1)."""
+    """The scheduler's bucket hint (padded batch size). ``0`` (default, compatible with older
+    producers): the worker picks the smallest ready graph bucket that fits its rows, or eager if
+    none fits. ``> 0``: minimum bucket size floor when synchronizing buckets across domains.
+    ``< 0``: force eager execution for this step (stage2-contract.md §9.1)."""
     draft_tokens: int = 0
     """Speculation (doc/specs/mtp.md): 0 without; else SGLang's ``num_draft_tokens`` D. Each decode
     row then verifies D tokens, its input token and D - 1 drafts, and advances by as many as are
@@ -154,6 +158,8 @@ class Sampled(msgspec.Struct, frozen=True):
     rows: Column
     counts: Column
     tokens: Column
+    errors: dict[int, str] = {}
+    """Worker-local rows whose samples must be discarded and requests ended with errors."""
 
 
 class StepStats(msgspec.Struct, frozen=True):

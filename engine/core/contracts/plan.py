@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import msgspec
 
@@ -60,8 +60,9 @@ class PlanService(Protocol):
         eagerly."""
         ...
 
-    def replay_idle(self) -> bool:
-        """Participate in this step's expert collectives on a rank with no requests, if a valid idle graph exists."""
+    def replay_idle(self, batch: PersistentBatch | None = None, bucket: int = 0) -> bool:
+        """Participate in this step's expert collectives on a rank with no requests, if a valid idle
+        graph exists (or replay a padding bucket ``>= bucket`` when ``bucket > 0``)."""
         ...
 
     def buckets(self, phase: Phase) -> list[int]:
@@ -86,21 +87,41 @@ class PlanService(Protocol):
         ...
 
     def verify(self, batch: PersistentBatch, view: BatchPlan, input_ids: Tensor,
-               positions: Tensor) -> tuple[Tensor, Tensor]:
+               positions: Tensor, *, sync_bucket: int = 0) -> tuple[Tensor, Tensor]:
         """The target model over each row's D tokens: logits and hidden states ``[rows * D, ...]``. The GDN
         layers keep their states after each token in the intermediate buffers and change no row's state
         but its conv window, which ``commit`` puts right."""
         ...
 
     def draft(self, batch: PersistentBatch, view: BatchPlan, input_ids: Tensor, positions: Tensor, hidden: Tensor,
-              last_index: Tensor) -> tuple[Tensor, Tensor]:
+              last_index: Tensor, *, sync_bucket: int = 0) -> tuple[Tensor, Tensor]:
         """The draft model (``DraftModel.draft_forward``) after only the attention backend prepared ``view``."""
         ...
 
-    def commit(self, steps: Tensor, track_steps: Tensor) -> None:
+    def commit(self, steps: Tensor, track_steps: Tensor, after_event: Any = None) -> None:
         """After the last ``verify``: each lane's GDN state after its step ``steps[i]`` into its slot, after
-        ``track_steps[i]`` (``>= 0``) into its tracking slot (``GDNBackend.commit``)."""
+        ``track_steps[i]`` (``>= 0``) into its tracking slot (``GDNBackend.commit``). When ``after_event``
+        is given, an asynchronous commit waits on it before reading ``steps`` and ``track_steps``."""
         ...
+
+
+@runtime_checkable
+class DevSpecPlanService(Protocol):
+    """Optional device-resident speculative graph paths on ``plan@1``."""
+
+    def supports_dev_spec(self, n: int, steps: int, *, sync_bucket: int = 0) -> bool: ...
+
+    def draft_chain_dev(self, batch: PersistentBatch, n: int, idx_dev: Tensor,
+                        start_dev: Tensor, *, sync_bucket: int = 0) -> Tensor | None: ...
+
+    def draft_decode_dev(self, batch: PersistentBatch, n: int, idx_dev: Tensor, input_ids: Tensor,
+                         positions: Tensor, hidden: Tensor, *, sync_bucket: int = 0) -> tuple[Tensor, Tensor] | None: ...
+
+    def verify_dev(self, batch: PersistentBatch, rids: Sequence[int], idx_dev: Tensor, start_dev: Tensor,
+                   start_lb: Sequence[int], input_ids: Tensor, positions: Tensor,
+                   *, sync_bucket: int = 0) -> tuple[Tensor, Tensor] | None: ...
+
+    def draft_extend_fast(self, n: int, input_ids: Tensor, last_index: Tensor) -> tuple[Tensor, Tensor] | None: ...
 
 
 class Backend(Protocol):
@@ -177,11 +198,48 @@ class GDNBackend(Backend, Protocol):  # the verify step's commit is ``commit`` b
         ``projected_qkvz``; the gated RMSNorm with ``z`` and the output projection are the model's."""
         ...
 
-    def commit(self, steps: Tensor, track_steps: Tensor) -> None:
+    def commit(self, steps: Tensor, track_steps: Tensor, *, after_event: Any = None) -> None:
         """After a verify step (``prepare`` of a decode plan with ``draft_tokens``; doc/specs/mtp.md):
         every layer's state after lane ``i``'s step ``steps[i]`` into the lane's slot, and where
         ``track_steps[i] >= 0`` the state after that step into its ``StateTrack`` slot. On the device."""
         ...
+
+
+@runtime_checkable
+class CommitBackend(Protocol):
+    """A backend whose verify step requires a post-accept state commit (e.g. GDN / linear attention)."""
+
+    def commit(self, steps: Tensor, track_steps: Tensor, *, after_event: Any = None) -> None: ...
+
+
+@runtime_checkable
+class DraftGraphLayout(Protocol):
+    """Fixed per-bucket device buffers mutated in-graph by ``DraftChainGraphPlan``."""
+
+    row_indices: Any
+    out_loc: Any
+    token_seq_lens: Any
+
+
+@runtime_checkable
+class DevSpecBackend(Protocol):
+    """Optional backend capability for device-resident speculative graph preparation."""
+
+    def can_prepare_spec_dev(self, v_bucket: int, steps: int, d_bucket: int) -> bool: ...
+
+    def prepare_verify_graph_dev(self, batch: PersistentBatch, size: int, steps: int, rids: Sequence[int],
+                                 idx_dev: Tensor, start_dev: Tensor, start_lb: Sequence[int]) -> bool: ...
+
+
+@runtime_checkable
+class DraftChainBackend(Protocol):
+    """Optional attention backend capability for fused multi-step ``DraftChainGraphPlan``."""
+
+    def supports_draft_chain_dev(self, device: Any) -> bool: ...
+
+    def draft_graph_layout(self, size: int) -> DraftGraphLayout | None: ...
+
+    def prepare_draft_chain_dev(self, batch: PersistentBatch, size: int, idx_dev: Tensor) -> bool: ...
 
 
 class PersistentBatch(Protocol):

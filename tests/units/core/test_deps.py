@@ -435,3 +435,79 @@ def test_the_same_inputs_give_the_same_plan(tmp_path: Path) -> None:
     a = Case(tmp_path / "1", config={"pkg.plan": 16, "pkg.live": 2}).plan()
     b = Case(tmp_path / "2", config={"pkg.plan": 16, "pkg.live": 2}).plan()
     assert a == b
+
+
+def test_adding_or_removing_optional_service_reloads_consumer(tmp_path: Path) -> None:
+    """Hot-installing or removing an optional extension (e.g. pd-disagg / hicache) reloads staying consumers."""
+    consumer_toml = manifest_toml(
+        "pkg.host",
+        "pkg.host.unit:Unit",
+        provides=["pkg.host@1"],
+        optional=["pkg.ext@1"],
+    )
+    ext_toml = manifest_toml(
+        "pkg.ext",
+        "pkg.ext.unit:Unit",
+        provides=["pkg.ext@1"],
+        config={"ext.role": {"type": "str", "default": "none", "binding": "live"}},
+    )
+    base_files = {
+        **BASE,
+        "pkg/host/unit.toml": consumer_toml,
+        "pkg/host/unit.py": "class Unit:\n    pass\n",
+    }
+    with_ext = {
+        **base_files,
+        "pkg/ext/unit.toml": ext_toml,
+        "pkg/ext/unit.py": "class Unit:\n    pass\n",
+    }
+
+    # 1. Adding pkg.ext reloads pkg.host so it rebinds optional pkg.ext@1.
+    add_plan = Case(
+        tmp_path / "add",
+        base=base_files,
+        new=with_ext,
+        units=("pkg.a", "pkg.b", "pkg.host"),
+        config={"ext.role": "prefill"},
+    ).plan()
+    pa_add = only(add_plan)
+    assert pa_add.reload is not None
+    assert "pkg.host" in reloaded(pa_add)
+    assert any(u.id == "pkg.ext" for u in [*pa_add.stage, *pa_add.reload.units_to_add])
+    assert pa_add.config.get("ext.role") == "prefill"
+
+    # 2. Removing pkg.ext reloads pkg.host so it cleanly unbinds pkg.ext@1.
+    rm_plan = Case(
+        tmp_path / "rm",
+        base=with_ext,
+        new=base_files,
+        units=("pkg.a", "pkg.b", "pkg.host", "pkg.ext"),
+    ).plan()
+    pa_rm = only(rm_plan)
+    assert pa_rm.reload is not None
+    assert pa_rm.reload.units_to_remove == ["pkg.ext"]
+    assert "pkg.host" in reloaded(pa_rm)
+
+
+def test_replacing_unit_with_same_service_defers_new_unit_to_safe_point(tmp_path: Path) -> None:
+    """When policy B replaces policy A on the same service, B must NOT stage while A still holds the service."""
+    pol_a = manifest_toml("pkg.pol_a", "pkg.pol_a.unit:Unit", provides=["policy.order@1"])
+    pol_b = manifest_toml("pkg.pol_b", "pkg.pol_b.unit:Unit", provides=["policy.order@1"])
+    base_files = {
+        **BASE,
+        "pkg/pol_a/unit.toml": pol_a,
+        "pkg/pol_a/unit.py": "class Unit:\n    pass\n",
+    }
+    new_files = {
+        **BASE,
+        "pkg/pol_b/unit.toml": pol_b,
+        "pkg/pol_b/unit.py": "class Unit:\n    pass\n",
+    }
+    p = Case(tmp_path, base=base_files, new=new_files, units=("pkg.a", "pkg.b", "pkg.pol_a")).plan()
+    pa = only(p)
+    assert not isinstance(p, Failed)
+    assert [u.id for u in pa.stage] == []
+    assert pa.reload is not None
+    assert pa.reload.units_to_remove == ["pkg.pol_a"]
+    assert [u.id for u in pa.reload.units_to_add] == ["pkg.pol_b"]
+    assert any("policy.order@1" in n for n in p.notes), p.notes

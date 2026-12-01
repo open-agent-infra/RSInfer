@@ -31,4 +31,6 @@ def cut(cfg: dict[str, Any], layers: int) -> dict[str, Any]:
     t["num_hidden_layers"] = layers
     if "layer_types" in t:
         t["layer_types"] = t["layer_types"][:layers]
+    if "mlp_layer_types" in t:
+        t["mlp_layer_types"] = t["mlp_layer_types"][:layers]
     return out

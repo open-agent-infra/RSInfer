@@ -4,6 +4,7 @@ cache with the mamba ``extra_buffer`` strategy, on ids alone."""
 from __future__ import annotations
 
 from array import array
+from typing import Any
 
 import pytest
 
@@ -19,7 +20,7 @@ def paged(page: int) -> list[StateDecl]:
     return [StateDecl(KV, 0, {"k": ((page, 1, 8), "bf16")}, "request", tokens_per_item=page), DECLS[1]]
 
 
-def ledger(pages: int = 64, slots: int = 20, **kw: int) -> RadixLedger:
+def ledger(pages: int = 64, slots: int = 20, **kw: Any) -> RadixLedger:
     led = RadixLedger(DECLS, **kw)
     led.set_capacity({KV: pages, GDN: slots})
     return led
@@ -37,6 +38,66 @@ def run(led: RadixLedger, rid: int, prompt: list[int], step: int, upto: int, *, 
     out["reserved"] = r
     led.retire(step)
     return out
+
+
+def test_transfer_pin_keeps_finished_request_checkpoint_until_every_copy_finishes() -> None:
+    led = ledger()
+    prompt = list(range(200))
+    run(led, 1, prompt, 1, 200, admit=210)
+    led.commit(1, prompt)
+    pinned = led.pin_checkpoint(prompt[:192])
+    assert pinned is not None
+    node, items = pinned
+    assert len(items[KV]) == 12 and len(items[GDN]) == 1
+    led.release(1, 1, prompt)
+    assert led.tree.evict_pages(64) == ([], [])
+    assert led.tree.evict_states(20) == ([], [])
+    assert led.check() == []
+    with pytest.raises(ValueError, match="transfers still own"):
+        led.set_capacity({KV: 128, GDN: 20})
+    old_tree = led.tree
+    led.flush()
+    assert led.stale and led.tree is old_tree
+    assert led.pin_checkpoint(prompt[:192]) is None
+    led.unpin_checkpoint(node)
+    assert not led.stale and led.tree is not old_tree and led.check() == []
+    with pytest.raises(ValueError, match="not owned"):
+        led.unpin_checkpoint(node)
+
+
+def test_restoring_checkpoint_is_private_until_success_and_duplicates_return_unused_items() -> None:
+    led = ledger()
+    prefix = list(range(192))
+    restoration = led.begin_restore(prefix)
+    assert restoration is not None and led.check() == []
+    assert led.match(1, [*prefix, 999]) == 0
+    led.finish_restore(restoration, True)
+    assert led.match(1, [*prefix, 999]) == 192 and led.check() == []
+    original = led.tree.match(prefix).node
+    duplicate = led.begin_restore(prefix)
+    assert duplicate is not None and led.check() == []
+    led.finish_restore(duplicate, True)
+    assert led.tree.match(prefix).node is original and led.check() == []
+    with pytest.raises(ValueError, match="not pending"):
+        led.finish_restore(duplicate, True)
+
+
+def test_failed_or_invalidated_restore_never_becomes_a_cache_hit() -> None:
+    led = ledger()
+    prefix = list(range(192))
+    assert led.begin_restore(prefix[:-1]) is None
+    restoration = led.begin_restore(prefix)
+    assert restoration is not None
+    led.finish_restore(restoration, False)
+    assert led.match(1, [*prefix, 999]) == 0 and led.check() == []
+    restoration = led.begin_restore(prefix)
+    assert restoration is not None
+    tree = led.tree
+    led.flush()
+    assert led.stale and led.tree is tree and led.check() == []
+    led.finish_restore(restoration, True)
+    assert not led.stale and led.tree is not tree
+    assert led.match(1, [*prefix, 999]) == 0 and led.check() == []
 
 
 def test_a_prompt_computed_once_is_where_the_next_one_starts_from_its_last_checkpoint() -> None:
@@ -367,4 +428,163 @@ def test_incremental_waiting_matches_track_splits_extensions_and_evictions() -> 
     for rid, prompt in ((10, waiting_a), (11, waiting_b)):
         assert led.match(rid, prompt) == led.tree.match(led._limit(prompt)).prefix
     led.cancel(4, 4)
+    assert led.check() == []
+
+
+def test_path_cap_evicts_unlocked_anchor_on_insert_and_unpin_and_live_update() -> None:
+    led = RadixLedger(DECLS, max_states_per_path=1)
+    led.set_capacity({KV: 64, GDN: 16})
+    p1 = list(range(1, 132))  # 131 tokens -> checkpoint at 128
+    p2 = list(range(1, 260))  # 259 tokens -> checkpoint at 256
+    p3 = list(range(1, 388))  # 387 tokens -> checkpoint at 384
+
+    # Turn 1: inserts checkpoint at 128.
+    assert led.admit(1, p1, len(p1), 1) is not None
+    assert led.reserve(1, len(p1), 1) is not None
+    led.retire(1)
+    led.commit(1, p1)
+    led.release(1, 1, p1)
+    n128 = led.tree.match(p1[:128]).node
+    assert n128.depth == 128 and n128.state is not None
+
+    # Turn 2 extends the same linear path to 256: old anchor (128) is unlocked in _insert and
+    # must be immediately trimmed on commit instead of lingering until a later turn.
+    assert led.admit(2, p2, len(p2), 2) is not None
+    assert led.reserve(2, len(p2), 2) is not None
+    led.retire(2)
+    led.commit(2, p2)
+    assert n128.state is None
+    n256 = led.tree.match(p2[:256]).node
+    assert n256.depth == 256 and n256.state is not None
+    led.release(2, 2, p2)
+
+    # Pin 256 (simulating in-flight CPU backup), extend to 384 (256 must stay while pinned),
+    # then unpin 256 -> 256 must be immediately trimmed now that a deeper stated node exists.
+    pinned = led.pin_checkpoint(p2[:256])
+    assert pinned is not None
+    assert led.admit(3, p3, len(p3), 3) is not None
+    assert led.reserve(3, len(p3), 3) is not None
+    led.retire(3)
+    led.commit(3, p3)
+    assert n256.state is not None  # still pinned by backup transfer
+    led.unpin_checkpoint(pinned[0])
+    assert n256.state is None  # immediately trimmed after backup unpin
+    led.release(3, 3, p3)
+    assert led.check() == []
+
+    # Live tightening via set_max_states_per_path: build a chain with uncapped (-1) plus a fork,
+    # then tighten to 1 -> trims linear interior node while preserving fork and leaves.
+    led2 = RadixLedger(DECLS, max_states_per_path=-1)
+    led2.set_capacity({KV: 128, GDN: 24})
+    base = list(range(1000, 1132))  # 131 tokens -> checkpoint at 128
+    mid = [*base[:128], *range(2000, 2132)]  # 259 tokens -> checkpoint at 256 (will become fork)
+    br_a = [*mid[:256], *range(3000, 3132)]  # 387 tokens -> checkpoint at 384 (leaf A)
+    br_b = [*mid[:256], *range(4000, 4132)]  # 387 tokens -> checkpoint at 384 (leaf B)
+    for step, prompt in enumerate((base, mid, br_a, br_b), start=1):
+        assert led2.admit(step, prompt, len(prompt), step) is not None
+        assert led2.reserve(step, len(prompt), step) is not None
+        led2.retire(step)
+        led2.commit(step, prompt)
+        led2.release(step, step, prompt)
+    node_128 = led2.tree.match(base[:128]).node
+    node_256 = led2.tree.match(mid[:256]).node
+    node_a = led2.tree.match(br_a[:384]).node
+    node_b = led2.tree.match(br_b[:384]).node
+    assert all(n.state is not None for n in (node_128, node_256, node_a, node_b))
+
+    led2.set_max_states_per_path(1)
+    assert node_128.state is None  # linear interior trimmed
+    assert node_256.state is not None  # fork preserved
+    assert node_a.state is not None and node_b.state is not None  # leaves preserved
+    assert led2.check() == []
+
+
+def test_path_cap_excludes_ancestor_forks_so_k2_keeps_prefill_before_decode_tail() -> None:
+    """Shared forks (e.g. system prompt / prior turns) must not consume the K=2 linear cap
+    and evict a turn's prefill checkpoint before its decode tail."""
+    led = RadixLedger(DECLS, max_states_per_path=2)
+    led.set_capacity({KV: 256, GDN: 32})
+
+    sys_prompt = list(range(1, 132))  # checkpoint at 128
+    # Branch another session off sys_prompt[:128] so 128 becomes a shared fork (len(children) == 2).
+    other = [*sys_prompt[:128], *range(9000, 9132)]
+    t1_prefill = [*sys_prompt[:128], *range(1000, 1132)]  # checkpoint at 256
+    t1_finish = [*t1_prefill[:256], *range(2000, 2132)]  # decode tail checkpoint at 384
+    # Turn 2 strips <think> and forks off t1_prefill[:256], creating t2_prefill (384) -> t2_finish (512).
+    t2_prefill = [*t1_prefill[:256], *range(3000, 3132)]
+    t2_finish = [*t2_prefill[:384], *range(4000, 4132)]
+    # A 3rd linear checkpoint along t2 (640) must trim t2_prefill (384) while keeping forks intact.
+    t2_extra = [*t2_finish[:512], *range(5000, 5132)]
+
+    for step, seq in enumerate((sys_prompt, other, t1_prefill, t1_finish), start=1):
+        assert led.admit(step, seq, len(seq), step) is not None
+        assert led.reserve(step, len(seq), step) is not None
+        led.retire(step)
+        led.commit(step, seq)
+        led.release(step, step, seq)
+
+    node_sys = led.tree.match(sys_prompt[:128]).node
+    node_t1_pre = led.tree.match(t1_prefill[:256]).node
+    node_t1_fin = led.tree.match(t1_finish[:384]).node
+    assert len(node_sys.children) == 2 and node_sys.state is not None
+    assert node_t1_pre.state is not None  # preserved despite shared system-prompt fork!
+    assert node_t1_fin.state is not None
+
+    # Turn 2 forks at node_t1_pre (now 2 ancestor forks: node_sys + node_t1_pre).
+    for step, seq in enumerate((t2_prefill, t2_finish), start=5):
+        assert led.admit(step, seq, len(seq), step) is not None
+        assert led.reserve(step, len(seq), step) is not None
+        led.retire(step)
+        led.commit(step, seq)
+        led.release(step, step, seq)
+
+    node_t2_pre = led.tree.match(t2_prefill[:384]).node
+    node_t2_fin = led.tree.match(t2_finish[:512]).node
+    assert len(node_t1_pre.children) == 2 and node_t1_pre.state is not None
+    assert node_t2_pre.state is not None  # still preserved with 2 ancestor forks!
+    assert node_t2_fin.state is not None
+
+    # Adding a 3rd linear checkpoint on t2 exceeds K=2 -> trims oldest linear node (node_t2_pre).
+    assert led.admit(7, t2_extra, len(t2_extra), 7) is not None
+    assert led.reserve(7, len(t2_extra), 7) is not None
+    led.retire(7)
+    led.commit(7, t2_extra)
+    led.release(7, 7, t2_extra)
+    node_t2_ext = led.tree.match(t2_extra[:640]).node
+    assert node_sys.state is not None and node_t1_pre.state is not None  # forks intact
+    assert node_t2_pre.state is None  # 3rd linear checkpoint trimmed oldest linear state
+    assert node_t2_fin.state is not None and node_t2_ext.state is not None
+    assert led.check() == []
+
+
+def test_kv_token_capacity_includes_evictable_unlocked_radix_pages() -> None:
+    """kv_token_capacity reports free + evictable unlocked KV tokens (excluding active locked pages)."""
+    led = ledger(pages=16, slots=16)  # page=16, track_interval=64 (4 pages)
+    p = led.page
+    total = 16 * p
+    assert led.kv_token_capacity() == (total, total)
+
+    prompt = list(range(1, 5 * p + 1))  # 5 pages (80 tokens) -> caches 4 pages (64 tokens) on commit
+    assert led.admit(1, prompt, len(prompt), 1) is not None
+    assert led.reserve(1, len(prompt), 1) is not None
+    # Active request holds 5 pages -> total - 5*p available.
+    assert led.kv_token_capacity() == (total, total - 5 * p)
+    led.retire(1)
+    led.commit(1, prompt)
+    # Still locked by live request 1.
+    assert led.kv_token_capacity() == (total, total - 5 * p)
+    led.release(1, 1, prompt)
+    # 4 pages remain cached in radix tree (len(free[KV]) == 12), unlocked -> all 16 pages available!
+    assert len(led.free[KV]) == 12
+    assert led.kv_token_capacity() == (total, total)
+
+    # A second request hitting the 4-page cached prefix locks those 4 pages + reserves 2 new pages -> 6 pages active.
+    prompt2 = [*prompt[:4 * p], *range(1000, 1000 + 2 * p)]
+    got2 = led.admit(2, prompt2, len(prompt2), 2)
+    assert got2 is not None and got2.prefix == 4 * p
+    assert led.reserve(2, len(prompt2), 2) is not None
+    assert led.kv_token_capacity() == (total, total - 6 * p)
+    led.retire(2)
+    led.release(2, 2, prompt2)
+    assert led.kv_token_capacity() == (total, total)
     assert led.check() == []

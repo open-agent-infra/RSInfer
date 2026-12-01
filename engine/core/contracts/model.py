@@ -121,3 +121,20 @@ class DraftModel(Model, Protocol):
         norm ``[rows, hidden]``, both at ``last_index``. Of the backends only ``layers.attn@1`` is
         prepared for it. ``hidden`` is given up: a norm may write over it."""
         ...
+
+
+class ModelTransferDescriptor(Protocol):
+    """Optional model metadata consumed by state-transfer extensions (PD disagg, HiCache).
+
+    Lets model packages declare draft/optional state layers and excluded draft weight prefixes
+    so transfer packages never hardcode model-specific naming conventions (such as ``"mtp."``).
+    """
+
+    @property
+    def draft_weight_prefixes(self) -> tuple[str, ...]:
+        """Weight name prefixes belonging only to speculative draft modules."""
+        ...
+
+    def optional_state_layers(self, draft_tokens: int) -> frozenset[int]:
+        """Layer indices whose state buffers are optional during heterogeneous peer transfers."""
+        ...

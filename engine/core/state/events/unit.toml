@@ -1,0 +1,11 @@
+[unit]
+id = "core.state.events"
+kind = "state"
+process = ["sched"]
+entry = "core.state.events.unit:Unit"
+
+[provides]
+services = ["events.kv@1"]
+
+[config]
+"kv_events_config" = { type = "dict", default = {}, binding = "startup", doc = "PAI/vLLM-compatible ZMQ KV cache events and replay config (enable_kv_cache_events, publisher, endpoint, replay_endpoint, buffer_steps, hwm, max_queue_size, topic)." }

@@ -9,8 +9,10 @@ services = ["frontend.http@1"]
 
 [requires]
 services = ["frontend.tokenizer@1", "frontend.detok@1", "proc.control@1", "proc.streams@1"]
+optional = ["frontend.pd@1"]
 
 [capabilities]
+accept_config = true
 actions = ["drain"]  # the engine's gate for changes (doc/specs/empty-apply.md)
 
 [config]
@@ -21,7 +23,9 @@ actions = ["drain"]  # the engine's gate for changes (doc/specs/empty-apply.md)
 "frontend.scheduler" = { type = "dict", default = {}, binding = "startup", doc = "Scheduler ProcId, looked up through the supervisor (again when it is replaced) unless requests_address is set." }
 "frontend.max_tokens" = { type = "int", default = 4096, binding = "startup" }
 "frontend.max_requests" = { type = "int", default = 1024, binding = "startup" }
+"frontend.structural_tags" = { type = "bool", default = false, binding = "startup", doc = "Enable XGrammar structural tags for token completions." }
 "frontend.io_timeout_s" = { type = "float", default = 2.0, binding = "startup" }
 "frontend.response_timeout_s" = { type = "float", default = 120.0, binding = "startup", doc = "Maximum silence between scheduler responses; request cleanup still sends cancellation." }
 "frontend.start_timeout_s" = { type = "float", default = 15.0, binding = "startup" }
 "frontend.shutdown_timeout_s" = { type = "float", default = 10.0, binding = "startup" }
+"frontend.min_stream_interval_ms" = { type = "float", default = 0.0, binding = "live", doc = "Minimum streaming coalesce interval in ms applied on top of per-request stream_interval_ms." }

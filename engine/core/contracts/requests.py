@@ -11,6 +11,7 @@ from typing import ClassVar, Literal
 import msgspec
 
 from core.contracts.columns import Column
+from core.contracts.pd import PDHandoff, PDRequest
 from core.contracts.sampling import SamplingParams
 
 REQUESTS = "frontend.requests@1"
@@ -32,6 +33,10 @@ class NewRequest(msgspec.Struct, frozen=True):
     sampling: SamplingParams = SamplingParams()
     max_tokens: int = 256
     stop_token_ids: list[int] = []
+    pd: PDRequest | None = None
+    """Optional PD disaggregation export/import directive."""
+    external_id: str = ""
+    """Optional caller-supplied external request ID (e.g. Router ``request_id``) for prefill-remaining deduplication."""
 
 
 class AbortRequest(msgspec.Struct, frozen=True):
@@ -63,3 +68,9 @@ class TokenEvents(msgspec.Struct, frozen=True):
     finished: dict[int, FinishReason] = {}
     errors: dict[int, str] = {}
     """Requests the scheduler refused, with why; they also appear in ``finished`` (``abort``)."""
+    cached_tokens: dict[int, int] = {}
+    """Prefix-cached prompt tokens admitted for each finished request."""
+    pd_handoffs: dict[int, PDHandoff] = {}
+    """Completed PD prefill export metadata per finished export request."""
+    cached_prefix_tokens: dict[int, int] = {}
+    """Prompt prefix tokens reused at admission (HBM + restored CPU), emitted once on a request's first step."""

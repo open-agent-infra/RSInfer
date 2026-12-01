@@ -15,7 +15,6 @@ import uuid
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Protocol, cast
 
@@ -35,14 +34,18 @@ from core.ipc.channels import Channels
 from core.ipc.config import IpcTunables
 from core.ipc.records import RecordBuilder, decode_record, encode_record, read_sections
 from core.ipc.stream import StreamAddress
+from pathlib import Path
 from core.sched.loop import Scheduler
 from core.state.alloc.unit import JointLedger
-from policies.prefill_first.unit import PrefillFirst
 from sched.reqs.unit import RequestTable
+from tests.units.scheduler.units.schedfix.compose.unit import FixturePrefillFirst
 from tests.units.scheduler.units.schedfix.worker.unit import FixtureWorker
 from unit.runtime import ProcessPlan, ReloadPlan, UnitRuntime, UnitSpec
 
-ENGINE = Path(__file__).resolve().parents[3] / "engine"
+from tests.units.support.engine_tree import assembled_engine
+
+ENGINE = assembled_engine()
+FIXTURE_UNITS = Path(__file__).resolve().parent / "units" / "schedfix"
 BIND = "127.0.0.1"
 SCHED = ProcId(HostId("host-a"), "sched", 0)
 WORKERS = (ProcId(HostId("host-b"), "worker", 0), ProcId(HostId("host-c"), "worker", 1),
@@ -55,10 +58,11 @@ DECLS = [StateDecl("kv.paged", 0, {"k": ((PAGE, 1, 8), "bf16")}, "request", toke
          StateDecl("gdn.slots", 1, {"s": ((8, 8), "f32")}, "slot")]
 PAGES = {"kv.paged": PAGE, "gdn.slots": 0}
 CAPACITY = {"kv.paged": 64, "gdn.slots": 8}
-UNITS = ("sched/reqs", "core/state/alloc", "policies/fcfs", "policies/prefill_first", "core/sched")
-READ = ("worker/batch", "state/kv_paged", "core/state/holder", "executors/pytorch", "state/host_cache")
-"""The worker units whose keys the scheduler host's units read (``batch.max_rows``,
-``batch.max_context_len``, ``state.kv.page_size``, ``holder.sleep``, ``hicache.*``); not loaded."""
+UNITS = ("sched/reqs", "core/state/alloc", "core/sched")
+FIXTURE_POLICY_UNITS = ("order", "compose")
+READ = ("worker/batch", "core/state/holder", "executors/pytorch")
+"""The core worker units whose keys the scheduler host's units read (``batch.max_rows``,
+``batch.max_context_len``, ``holder.sleep``); not loaded."""
 
 
 class Directory:
@@ -125,6 +129,7 @@ class Output:
     error: str | None = None
     identities: set[str] = field(default_factory=set[str])
     """The identities the steps that gave it tokens ran under."""
+    cached_prefix_events: list[int] = field(default_factory=list[int])
 
 
 class Lookup(Protocol):
@@ -169,6 +174,8 @@ class Client:
                 self.outputs[rid].finished = reason
             for rid, error in events.errors.items():
                 self.outputs[rid].error = error
+            for rid, cached in events.cached_prefix_tokens.items():
+                self.outputs[rid].cached_prefix_events.append(cached)
 
     def close(self) -> None:
         self.channels.close()
@@ -226,6 +233,7 @@ def request(rid: int, prompt: Sequence[int], max_tokens: int, *, seed: int | Non
 
 def specs(extra: Sequence[UnitSpec] = (), skip: Sequence[str] = ()) -> list[UnitSpec]:
     out = [UnitSpec(load_manifest(ENGINE / path / "unit.toml").unwrap()) for path in UNITS]
+    out.extend(UnitSpec(load_manifest(FIXTURE_UNITS / path / "unit.toml").unwrap()) for path in FIXTURE_POLICY_UNITS)
     return [s for s in out if str(s.id) not in skip] + list(extra)
 
 
@@ -253,7 +261,9 @@ class Engine:
         self.runtime.provide_host("proc.control@1", self.control)
         self.runtime.provide_host("proc.streams@1", self.channels)
         try:
-            self.runtime.load_process_plan(ProcessPlan(SCHED, Identity("v1"), self.units, config=self.config)).unwrap()
+            self.runtime.load_process_plan(
+                ProcessPlan(SCHED, Identity("v1"), self.units, config=self.config)
+            ).unwrap()
         except BaseException:  # a unit refused its configuration: no socket is left for the GC's zmq term to wait on
             self.channels.close()
             self.zctx.destroy(linger=0)
@@ -380,7 +390,7 @@ class SwitchableCompose:
     """``policy.compose@1`` that, while ``bad``, asks for one prompt token more than is left."""
 
     def __init__(self, ctx: Any, config: Any) -> None:
-        self.good = PrefillFirst()
+        self.good = FixturePrefillFirst()
         self.bad = True
         ctx.provide("policy.compose@1", self)
 

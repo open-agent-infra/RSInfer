@@ -37,6 +37,9 @@ class Request:
     finished_reason: FinishReason | None = None
     finished_len: int | None = None
     computed: int = 0
+    admitted_prefix: int = 0
+    cached_prefix_tokens: int = 0
+    cached_reported: bool = False
     row: int | None = None
     route: StreamAddress | None = None
     prompt_tokens: Sequence[int] = field(default_factory=tuple)
@@ -81,9 +84,12 @@ class Step:
 
 
 def token_events(identity: str, outputs: Mapping[int, list[int]],
-                 finished: dict[int, FinishReason] | None = None) -> TokenEvents:
+                 finished: dict[int, FinishReason] | None = None,
+                 cached_prefix_tokens: dict[int, int] | None = None,
+                 cached: dict[int, int] | None = None) -> TokenEvents:
     offsets, tokens = ragged("i64", outputs.values())
-    return TokenEvents(identity, Column.of("i64", outputs), offsets, tokens, finished or {})
+    return TokenEvents(identity, Column.of("i64", outputs), offsets, tokens, finished or {}, {},
+                       cached or {}, {}, cached_prefix_tokens or {})
 
 
 class RequestTable:
@@ -162,6 +168,7 @@ class RequestTable:
             out_offs = array("i", [0])
             out_toks = array("q")
             finished: dict[int, FinishReason] = {}
+            cached: dict[int, int] = {}
             for row, tok in zip(rows, tokens):
                 rid = step_rows[row]
                 request = reqs[rid]
@@ -178,6 +185,9 @@ class RequestTable:
                         request.finished_len = inp.max_tokens
                         request.status = "finished"
                         finished[rid] = "length"
+                    if not request.cached_reported:
+                        cached[rid] = request.cached_prefix_tokens
+                        request.cached_reported = True
                     out_reqs.append(rid)
                     out_toks.append(tok)
                     out_offs.append(len(out_toks))
@@ -191,18 +201,23 @@ class RequestTable:
                     if request.finished_reason is not None:
                         finished[rid] = request.finished_reason
                     if emitted or rid in finished:
+                        if not request.cached_reported:
+                            cached[rid] = request.cached_prefix_tokens
+                            request.cached_reported = True
                         out_reqs.append(rid)
                         out_toks.extend(emitted)
                         out_offs.append(len(out_toks))
             step.sampled = True
+            finished_cached = {rid: reqs[rid].cached_prefix_tokens for rid in finished if rid in reqs} if finished else {}
             return TokenEvents(identity, Column("i64", out_reqs.tobytes()),
                                Column("i32", out_offs.tobytes()),
-                               Column("i64", out_toks.tobytes()), finished)
+                               Column("i64", out_toks.tobytes()), finished, {}, finished_cached, {}, cached)
         if len(set(rows)) != n_rows or any(n < 0 for n in counts) \
                 or sum(counts) != len(tokens) or any(row not in step_rows for row in rows):
             raise ValueError("malformed sampling result")
         outputs: dict[int, list[int]] = {}
         finished = {}
+        cached = {}
         offset = 0
         for row, count in zip(rows, counts, strict=True):
             rid = step_rows[row]
@@ -225,9 +240,15 @@ class RequestTable:
             if request.finished_reason is not None:
                 finished[rid] = request.finished_reason
             if emitted or rid in finished:
+                if not request.cached_reported:
+                    cached[rid] = request.cached_prefix_tokens
+                    request.cached_reported = True
                 outputs[rid] = emitted
         step.sampled = True
-        return token_events(identity, outputs, finished)
+        finished_cached = {
+            rid: self.requests[rid].cached_prefix_tokens for rid in finished if rid in self.requests
+        } if finished else {}
+        return token_events(identity, outputs, finished, cached, finished_cached)
 
     def cancel(self, request: int, identity: str, *, reason: FinishReason = "abort") -> TokenEvents:
         """End client-visible output immediately; keep the entry until its submitted steps retire."""

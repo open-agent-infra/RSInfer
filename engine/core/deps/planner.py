@@ -230,6 +230,9 @@ class _Planner:
         taken = sorted(k for k in m.config if k in declared)
         if taken:
             return f"it owns {taken}, declared here by another unit until the reload"
+        taken_services = sorted(name for name in m.provides.services if name in provided_now)
+        if taken_services:
+            return f"it provides {taken_services}, provided here by another unit until the reload"
         setting = sorted(k for k in m.reads.config if k in changed_keys)
         if setting:
             return f"it reads {setting}, which this change sets"
@@ -304,6 +307,27 @@ class _Planner:
         removed = before - target
         added = sorted(target - before)
         reload = {u for u in before & target if self.code_changed(u)}
+        # Reload staying units whose optional services appear, disappear, or change provider set
+        # so they rebind (e.g. frontend.http / core.sched / executors.pytorch / core.state.alloc
+        # when hot-installing or removing pd-disagg or hicache).
+        opt_changed_services: set[str] = set()
+        for u in added:
+            opt_changed_services.update(self._provides_new(u))
+        for u in removed:
+            opt_changed_services.update(self._provides_now(u))
+        for u in before & target:
+            opt_changed_services.update(set(self._provides_now(u)) ^ set(self._provides_new(u)))
+        if opt_changed_services:
+            for u in sorted(before & target):
+                if u in reload:
+                    continue
+                opt_new = set(w.new_tree.units[u].manifest.requires.optional)
+                old_s = self.base_tree.units.get(u)
+                opt_old = set(old_s.manifest.requires.optional) if old_s is not None else set()
+                hit = sorted((opt_new | opt_old) & opt_changed_services)
+                if hit:
+                    reload.add(u)
+                    w.notes.append(f"{intro.proc}: {u} reloads to rebind optional service(s) {hit}")
         new_values = {k: e.value for k, e in after.config.items()}
         changed_keys = {k: v for k, v in new_values.items() if k in intro.config and intro.config[k] != v}
         new_keys = {k: v for k, v in new_values.items() if k not in intro.config}

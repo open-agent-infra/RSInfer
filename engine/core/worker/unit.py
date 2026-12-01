@@ -15,8 +15,6 @@ the executor's (``core.contracts.execution``).
 - ``step()`` returns the last step answered: a pause waits for a follower to reach the step its
   leader stopped after.
 - Answers are written without waiting; what the reader does not take yet is tried next turn.
-- Every turn the executor's host tier of the prefix cache takes its commands and finishes its copies
-  (``poll_cache``); a pause waits for those copies too.
 """
 
 from __future__ import annotations
@@ -97,8 +95,20 @@ class WorkerLoop:
 
     # ------------------------------------------------------------------ the loop
 
+    def _read_plan(self, timeout: float, wake_check: Callable[[], bool] | None) -> bytes | None:
+        if wake_check is None:
+            return self.plans.read(timeout=timeout)
+        try:
+            return cast(Any, self.plans).read(timeout=timeout, wake_check=wake_check)
+        except TypeError:
+            if wake_check():
+                return None
+            return self.plans.read(timeout=min(timeout, 0.0005))
+
     def step(self) -> int | None:
-        self.executor.poll_cache()
+        poll_cache = getattr(self.executor, "poll_cache", None)
+        if poll_cache is not None:
+            poll_cache()
         self._announce()
         self._finish_ready()
         self._flush()
@@ -107,11 +117,23 @@ class WorkerLoop:
             if idle and self._idle_gc_armed:
                 self._idle_gc_armed = False
                 gc.collect(0)
-            raw = self.plans.read(timeout=self.idle_wait_s if idle else 0)
+            cache_busy = bool(getattr(self.executor, "cache_active", False))
+            cache_enabled = bool(getattr(self.executor, "cache_enabled", False))
+            wait_s = min(self.idle_wait_s, 0.0002) if (idle and cache_busy) else (self.idle_wait_s if idle else 0)
+            wake_check: Callable[[], bool] | None = None
+            if idle and wait_s > 0 and not cache_busy and cache_enabled:
+                wake_fn = getattr(self.executor, "cache_has_pending", None)
+                if callable(wake_fn):
+                    wake_check = cast(Callable[[], bool], wake_fn)
+            raw = self._read_plan(wait_s, wake_check)
             if raw is not None:
                 self._take(raw)
+                if poll_cache is not None:
+                    poll_cache()
                 self._finish_ready()
                 self._flush()
+            elif poll_cache is not None and (cache_busy or (wake_check is not None and wake_check())):
+                poll_cache()
         return self.epoch
 
     def quiesce(self) -> int | None:
@@ -121,7 +143,9 @@ class WorkerLoop:
             self._finish(self.taken[0])
             self._release()
         self.executor.synchronize()
-        self.executor.quiesce_cache()
+        quiesce_cache = getattr(self.executor, "quiesce_cache", None)
+        if quiesce_cache is not None:
+            quiesce_cache()
         deadline = self.clock() + self.quiesce_timeout_s
         while self.outbox and self.clock() < deadline:
             self._flush()

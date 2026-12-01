@@ -56,6 +56,27 @@ class ConfigEntry(msgspec.Struct, frozen=True):
     value: Any
 
 
+LEGACY_CONFIG_PREFIXES: tuple[tuple[str, str], ...] = (("rcache.", "hicache."),)
+
+
+def canonical_config_key(key: str) -> str:
+    """Rewrite legacy/alias config key prefixes (e.g. ``rcache.*``) to their canonical name (``hicache.*``)."""
+    for old, new in LEGACY_CONFIG_PREFIXES:
+        if key.startswith(old):
+            return new + key[len(old):]
+    return key
+
+
+def normalize_config_values(values: Mapping[str, Any]) -> dict[str, Any]:
+    """Rewrite legacy config keys to canonical names; explicit canonical keys win over legacy aliases."""
+    out: dict[str, Any] = {}
+    for key, value in values.items():
+        canon = canonical_config_key(key)
+        if canon == key or canon not in values:
+            out[canon] = value
+    return out
+
+
 def config_entries(units: Iterable[UnitManifest], manifests: Iterable[UnitManifest],
                    values: Mapping[str, Any]) -> dict[str, ConfigEntry]:
     """The keys ``units`` own or read (``[reads]``, often owned by a unit of another role), each with
@@ -63,15 +84,16 @@ def config_entries(units: Iterable[UnitManifest], manifests: Iterable[UnitManife
     What a process of these units must have declared before any of them is built. A read key that
     no manifest declares is left out: the runtime reports it when the reader is declared."""
     owners = {key: (m.id, decl) for m in manifests for key, decl in m.config.items()}
+    resolved = normalize_config_values(values)
     out: dict[str, ConfigEntry] = {}
     for m in units:
         for key, decl in m.config.items():
-            out[key] = ConfigEntry(m.id, decl, values.get(key, decl.default))
+            out[key] = ConfigEntry(m.id, decl, values.get(key, resolved.get(key, decl.default)))
     for m in units:
         for key in m.reads.config:
             if key not in out and key in owners:
                 owner, decl = owners[key]
-                out[key] = ConfigEntry(owner, decl, values.get(key, decl.default))
+                out[key] = ConfigEntry(owner, decl, values.get(key, resolved.get(key, decl.default)))
     return out
 
 
@@ -159,8 +181,11 @@ class ConfigStore:
 
     def declare_manifest(self, manifest: UnitManifest, values: dict[str, Any] | None = None) -> Result[None]:
         diags: list[Diagnostic] = []
+        raw = values or {}
+        resolved = normalize_config_values(raw)
         for key, decl in manifest.config.items():
-            r = self.declare(key, manifest.id, decl, (values or {}).get(key, ...))
+            val = raw[key] if key in raw else resolved.get(key, ...)
+            r = self.declare(key, manifest.id, decl, val)
             if isinstance(r, Failed):
                 diags += r.diagnostics
         return Failed(diags) if diags else Ok(None)
@@ -193,12 +218,26 @@ class ConfigStore:
         """Put declarations back as ``entries()`` returned them (reload rollback)."""
         self._keys = {k: _Key(e.owner, e.decl, e.value) for k, e in entries.items()}
 
+    def _resolve_key(self, key: str) -> str:
+        if key in self._keys:
+            return key
+        canon = canonical_config_key(key)
+        return canon if canon in self._keys else key
+
+    def _normalize_for_store(self, values: Mapping[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in values.items():
+            resolved = self._resolve_key(key)
+            if resolved == key or resolved not in values:
+                out[resolved] = value
+        return out
+
     def value(self, key: str) -> Any:
         """The current value, without recording a read."""
         return self._key(key).value
 
     def owner_of(self, key: str) -> UnitId | None:
-        k = self._keys.get(key)
+        k = self._keys.get(self._resolve_key(key))
         return k.owner if k else None
 
     def binding_of(self, key: str) -> str:
@@ -207,12 +246,13 @@ class ConfigStore:
     # -- values -------------------------------------------------------------
 
     def _key(self, key: str) -> _Key:
+        resolved = self._resolve_key(key)
         try:
-            return self._keys[key]
+            return self._keys[resolved]
         except KeyError:
             raise UndeclaredConfigKey(f"config key {key!r} is not declared") from None
 
-    def _validate(self, values: dict[str, Any]) -> list[Diagnostic]:
+    def _validate(self, values: Mapping[str, Any]) -> list[Diagnostic]:
         diags: list[Diagnostic] = []
         for key, value in values.items():
             k = self._keys.get(key)
@@ -227,10 +267,11 @@ class ConfigStore:
 
     def stage(self, values: dict[str, Any]) -> Result[dict[str, Any]]:
         """Validate new values; they take effect at ``commit()`` (an epoch boundary)."""
-        diags = self._validate(values)
+        normalized = self._normalize_for_store(values)
+        diags = self._validate(normalized)
         if diags:
             return Failed(diags)
-        changed = {k: v for k, v in values.items() if self._keys[k].value != v}
+        changed = {k: v for k, v in normalized.items() if self._keys[k].value != v}
         self._staged = changed
         return Ok(dict(changed))
 
@@ -248,10 +289,11 @@ class ConfigStore:
     def apply(self, values: dict[str, Any]) -> Result[dict[str, Any]]:
         """Set values without running hooks: part of a larger operation (a reload) that
         runs the hooks once it succeeded, or puts the old values back if it fails."""
-        diags = self._validate(values)
+        normalized = self._normalize_for_store(values)
+        diags = self._validate(normalized)
         if diags:
             return Failed(diags)
-        changed = {k: v for k, v in values.items() if self._keys[k].value != v}
+        changed = {k: v for k, v in normalized.items() if self._keys[k].value != v}
         for key, value in changed.items():
             self._keys[key].value = value
         return Ok(changed)
@@ -283,6 +325,7 @@ class ConfigStore:
     # -- reads --------------------------------------------------------------
 
     def read(self, key: str, reader: InstanceId) -> Any:
+        key = self._resolve_key(key)
         k = self._key(key)
         phase = _phase.get()
         if phase == "plan_build":
@@ -306,6 +349,7 @@ class ConfigStore:
         )
 
     def readers_of(self, key: str) -> set[InstanceId]:
+        key = self._resolve_key(key)
         r = self._reads
         out = {inst for (k, inst) in r.runtime if k == key}
         out |= {inst for (k, inst) in r.startup if k == key}
@@ -325,6 +369,7 @@ class ConfigStore:
     # -- hooks --------------------------------------------------------------
 
     def add_hook(self, key: str, reader: InstanceId, handler: Callable[[Any], None]) -> Callable[[], None]:
+        key = self._resolve_key(key)
         self._key(key)
         hooks = self._hooks.setdefault(key, {})
         if reader in hooks:
@@ -337,6 +382,7 @@ class ConfigStore:
         return remove
 
     def hooked(self, key: str) -> set[InstanceId]:
+        key = self._resolve_key(key)
         return set(self._hooks.get(key, {}))
 
     def hooks_of(self, reader: InstanceId) -> list[str]:
@@ -357,13 +403,20 @@ class ConfigView:
         self._reader = reader
         self._allowed = allowed
 
+    def _resolve(self, key: str) -> str | None:
+        if key in self._allowed:
+            return key
+        canon = canonical_config_key(key)
+        return canon if canon in self._allowed else None
+
     def __getitem__(self, key: str) -> Any:
-        if key not in self._allowed:
+        resolved = self._resolve(key)
+        if resolved is None:
             raise UndeclaredConfigKey(
                 f"{self._reader.unit} reads {key!r}, which is not in its manifest "
                 "([config] or [reads])"
             )
-        return self._store.read(key, self._reader)
+        return self._store.read(resolved, self._reader)
 
     def get(self, key: str) -> Any:
         return self[key]
@@ -371,12 +424,13 @@ class ConfigView:
     def peek(self, key: str) -> Any:
         """The current value without recording a read: for re-checking a dependency that was
         recorded already (a graph built from a value given in a change's action args)."""
-        if key not in self._allowed:
+        resolved = self._resolve(key)
+        if resolved is None:
             raise UndeclaredConfigKey(f"{self._reader.unit} peeks at {key!r}, which is not in its manifest")
-        return self._store.value(key)
+        return self._store.value(resolved)
 
     def keys(self) -> frozenset[str]:
         return self._allowed
 
     def __contains__(self, key: object) -> bool:
-        return key in self._allowed
+        return isinstance(key, str) and self._resolve(key) is not None

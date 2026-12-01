@@ -73,8 +73,8 @@ class StepWriter(Protocol):
 
 
 class StepReader(Protocol):
-    def read(self, timeout: float | None = None) -> bytes | None:
-        """The next record, or None if nothing arrived within ``timeout``."""
+    def read(self, timeout: float | None = None, *, wake_check: Callable[[], bool] | None = None) -> bytes | None:
+        """The next record, or None if nothing arrived within ``timeout`` (or ``wake_check`` fired)."""
         ...
 
     def close(self) -> None: ...
@@ -85,12 +85,13 @@ def backend_for(a: HostId, b: HostId) -> Backend:
 
 
 class _Backoff:
-    def __init__(self) -> None:
-        self._delay = 2e-5
+    def __init__(self, max_delay: float = 1e-3) -> None:
+        self._delay = min(2e-5, max_delay)
+        self._max = max_delay
 
     def wait(self) -> None:
         time.sleep(self._delay)
-        self._delay = min(self._delay * 2, 1e-3)
+        self._delay = min(self._delay * 2, self._max)
 
 
 class _Heartbeat(threading.Thread):
@@ -347,11 +348,11 @@ class ShmReader:
         self._hb = _Heartbeat(tun.heartbeat_interval_s, lambda: self._ring.beat(_O_RBEAT))
         self._hb.start()
 
-    def read(self, timeout: float | None = None) -> bytes | None:
+    def read(self, timeout: float | None = None, *, wake_check: Callable[[], bool] | None = None) -> bytes | None:
         r = self._ring
         cap = r.capacity
         deadline = None if timeout is None else time.monotonic() + timeout
-        backoff = _Backoff()
+        backoff = _Backoff(max_delay=5e-4 if wake_check is not None else 1e-3)
         while True:
             head, tail = r.u64(_O_HEAD), r.u64(_O_TAIL)
             if tail < head:
@@ -373,6 +374,8 @@ class ShmReader:
                     raise StreamClosed("producer closed the stream")
                 if r.gone(_O_WBEAT, _L_WRITER, self._tun.peer_timeout_s):
                     raise PeerLost("step-stream writer is gone")
+            if wake_check is not None and wake_check():
+                return None
             if deadline is not None and time.monotonic() > deadline:
                 return None
             backoff.wait()
@@ -591,15 +594,18 @@ class TcpReader:
         for seq, kind, payload in frames:
             self._take(seq, kind, payload)
 
-    def read(self, timeout: float | None = None) -> bytes | None:
+    def read(self, timeout: float | None = None, *, wake_check: Callable[[], bool] | None = None) -> bytes | None:
         if self._broken is not None:
             raise PeerLost(self._broken)
         deadline = None if timeout is None else time.monotonic() + timeout
+        max_poll_ms = 1 if wake_check is not None else 10
         while True:
             if self._ready:
                 return self._ready.popleft()
+            if wake_check is not None and wake_check():
+                return None
             # Never wait past the deadline: read(0) only looks.
-            wait_ms = 10 if deadline is None else min(10, max(0, math.ceil((deadline - time.monotonic()) * 1000)))
+            wait_ms = max_poll_ms if deadline is None else min(max_poll_ms, max(0, math.ceil((deadline - time.monotonic()) * 1000)))
             if self._sock.poll(wait_ms, zmq.POLLIN):
                 if self._frame(self._sock.recv()):
                     self._looked = time.monotonic()
@@ -621,6 +627,8 @@ class TcpReader:
                 if self._sock.poll(0, zmq.POLLIN):
                     continue
                 raise PeerLost("step-stream writer disconnected")
+            if wake_check is not None and wake_check():
+                return None
             if deadline is not None and time.monotonic() > deadline:
                 return None
 

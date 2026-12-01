@@ -6,11 +6,12 @@ does not need another shared Protocol here.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Protocol
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Protocol
 
 from core.contracts.state import StateDecl
-from core.contracts.tensor import Binding
+from core.contracts.tensor import Binding, Tensor
 
 
 class StateStore(Protocol):
@@ -65,11 +66,73 @@ class StateHolder(Protocol):
     allocate; a store with no count of its own takes the holder's. VMM reserve and grow come later
     (stage2-contract.md §10.3)."""
 
-    def size(self, states: Sequence[StateDecl], weights_bytes: int) -> Mapping[str, int]:
+    def size(self, states: Sequence[StateDecl], weights_bytes: int,
+             *, extra_item_bytes: Mapping[str, int] | None = None,
+             fixed_items: Mapping[str, int] | None = None) -> Mapping[str, int]:
         """Items per kind for ``states`` (every layer's declarations), the weights taking
-        ``weights_bytes`` of the device. Raises if a kind would get none."""
+        ``weights_bytes`` of the device. Optional ``extra_item_bytes`` adds per-item auxiliary
+        storage (such as ReplaySSM rings) to a kind's per-item cost; optional ``fixed_items``
+        bills explicitly configured item counts before sizing remaining auto-sized pools.
+        Raises if a kind would get none or the fixed counts exceed the budget."""
         ...
 
     def items(self, kind: str) -> int:
         """What ``size`` gave ``kind``; 0 if it was not sized."""
+        ...
+
+
+@dataclass(frozen=True)
+class TransferBufferDesc:
+    """Self-describing contiguous state buffer slice exposed by a ``TransferableStore``.
+
+    Item ``i`` occupies rows ``(i + 1) * per_item_rows .. (i + 2) * per_item_rows`` (row/item 0 is
+    the scratch/padding item) at byte address ``base_ptr + (i + 1) * item_stride_bytes``.
+    """
+
+    kind: str
+    key: str
+    tensor: Tensor
+    base_ptr: int
+    storage_ptr: int
+    storage_nbytes: int
+    item_stride_bytes: int
+    per_item_rows: int
+    shape: tuple[int, ...]
+    dtype_str: str
+    optional: bool = False
+
+
+class TransferableStore(Protocol):
+    """Trait implemented by state stores that can participate in zero-copy / RDMA / ZMQ transfers.
+
+    Allows transfer services (e.g. ``state.pd_transfer``) to introspect any store generically
+    without hardcoding store-specific internal attributes such as ``store.conv`` or ``store.tensors``.
+    """
+
+    def transfer_buffers(self, *, optional_layers: frozenset[int] = frozenset()) -> Sequence[TransferBufferDesc]:
+        """Return deterministic, sorted buffer descriptors for every transferable tensor in this store."""
+        ...
+
+
+@dataclass(frozen=True)
+class StoreAttachContext:
+    """Uniform attachment context handed by ``executors.pytorch`` to optional store extensions."""
+
+    stores: Mapping[str, Any]
+    synchronize: Callable[[], None]
+    page_size: int
+    optional_layers: frozenset[int]
+    exclude_weight_prefixes: tuple[str, ...]
+    make_compute_token: Callable[..., Callable[[], str]]
+    model_id: str = ""
+
+
+class StoreAttachment(Protocol):
+    """Optional worker extension (HiCache, PD transfer, ...) that attaches to the model's stores."""
+
+    @property
+    def enabled(self) -> bool: ...
+
+    def attach(self, ctx: StoreAttachContext) -> Callable[[], None]:
+        """Bind to the active model's stores and return an idempotent detach callback."""
         ...

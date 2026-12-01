@@ -105,6 +105,59 @@ def test_length_and_unsupported_parameters_are_reported(serving: tuple[str, Scri
         assert client.post("/v1/completions", json={"model": "missing", "prompt": "x"}).status_code == 404
 
 
+@pytest.mark.parametrize(("endpoint", "fields"), [
+    ("/v1/completions", {"prompt": "x"}),
+    ("/v1/completions", {"prompt_token_ids": [65], "stream": True}),
+    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}]}),
+])
+def test_additive_sampling_penalties_are_forwarded(serving: tuple[str, ScriptScheduler],
+                                                 endpoint: str, fields: dict[str, Any]) -> None:
+    url, scheduler = serving
+    request = {**fields, "model": "toy", "max_tokens": 3, "presence_penalty": -2.0, "frequency_penalty": 2.0}
+    with httpx.Client(base_url=url, timeout=10) as client:
+        assert client.post(endpoint, json={**request, "presence_penalty": -2.1}).status_code == 400
+        assert client.post(endpoint, json={**request, "frequency_penalty": 2.1}).status_code == 400
+        assert scheduler.new.empty()
+        assert client.post(endpoint, json=request).status_code == 200
+    sent = scheduler.new.get(timeout=2)
+    assert sent.sampling.presence_penalty == -2.0
+    assert sent.sampling.frequency_penalty == 2.0
+
+
+def test_structural_tags_are_checked_before_the_scheduler_receives_them() -> None:
+    scheduler = ScriptScheduler()
+    frontend = Frontend(scheduler)
+    checked: list[str] = []
+
+    def compile_tag(value: str) -> None:
+        if json.loads(value)["format"]["type"] != "const_string":
+            raise ValueError("invalid format")
+        checked.append(value)
+
+    payload: dict[str, Any] = {"model": "toy", "prompt_token_ids": [65], "stream": True,
+                               "request_id": "gateway-probe"}
+    tag = {"type": "structural_tag", "format": {"type": "const_string", "value": "fixed"}}
+    try:
+        with httpx.Client(base_url=frontend.url, timeout=10) as client:
+            assert client.post("/v1/completions", json={**payload, "structural_tag": tag}).status_code == 400
+            assert "capabilities" not in client.get("/v1/models").json()["data"][0]
+            frontend.server.manager.compile_tag = compile_tag
+            assert client.get("/v1/models").json()["data"][0]["capabilities"] == ["structural_tag"]
+            bad_tag = {**tag, "format": {"type": "invalid"}}
+            assert client.post("/v1/completions", json={**payload, "structural_tag": bad_tag}).status_code == 400
+            assert client.post("/v1/completions", json={**payload, "structural_tag": tag, "stop": ["x"]}).status_code == 400
+            assert scheduler.new.empty()
+            assert client.post("/v1/completions", json={**payload, "structural_tag": tag}).status_code == 200
+        sent = scheduler.new.get(timeout=2)
+        assert sent.external_id == "gateway-probe"
+        assert sent.sampling.grammar == checked[0]
+        assert json.loads(checked[0]) == tag
+        assert sent.sampling.grammar_stop_ids == tuple(sent.stop_token_ids)
+    finally:
+        frontend.close()
+        scheduler.close()
+
+
 def test_a_refusal_by_the_scheduler_is_an_error_in_http_and_sse() -> None:
     scheduler = ScriptScheduler(refuse="prompt plus max_tokens exceeds state capacity")
     front = Frontend(scheduler)
@@ -361,3 +414,129 @@ def test_incremental_decoder_preserves_unicode_and_partial_stop_at_finish() -> N
     assert decoder.push(list(b"aE")).text == "a"
     assert decoder.push(list(b"NDignored")).stopped
     assert decoder.push(list(b"late")).text == ""
+
+
+def test_concurrent_large_prompts_split_instead_of_overflowing_the_ring(
+    serving: tuple[str, ScriptScheduler],
+) -> None:
+    url, scheduler = serving
+    scheduler.text = "ok"
+    big_prompt = "a" * 120_000  # 120k i64 tokens (~960 KB) each; 8 together (~7.7 MB) exceed 4 MiB ring
+    with httpx.Client(base_url=url, timeout=20) as client, ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [
+            pool.submit(client.post, "/v1/completions", json={"model": "toy", "prompt": big_prompt, "max_tokens": 2})
+            for _ in range(8)
+        ]
+        responses = [f.result(timeout=15) for f in futures]
+    assert all(r.status_code == 200 for r in responses)
+
+
+def test_cached_prefix_tokens_emitted_on_first_sse_frame_and_usage(
+    serving: tuple[str, ScriptScheduler],
+) -> None:
+    url, scheduler = serving
+    scheduler.text = "abcd"
+    scheduler.cached_prefix_tokens = 768
+    with httpx.Client(base_url=url, timeout=10) as client:
+        # 1) Multi-token streaming prompt_token_ids: cached count on first frame only + final usage.
+        with client.stream("POST", "/v1/completions", json={
+            "model": "toy", "prompt_token_ids": [65] * 1025, "stream": True, "max_tokens": 3,
+        }) as stream:
+            assert stream.status_code == 200
+            frames = [line[6:] for line in stream.iter_lines() if line.startswith("data: ")]
+        assert frames[-1] == "[DONE]"
+        chunks = [json.loads(line) for line in frames[:-1]]
+        assert len(chunks) == 3
+        assert chunks[0]["prompt_cached_tokens"] == 768
+        assert "prompt_cached_tokens" not in chunks[1]
+        assert "prompt_cached_tokens" not in chunks[2]
+        assert chunks[-1]["usage"]["prompt_tokens"] == 1025
+        assert chunks[-1]["usage"]["prompt_tokens_details"] == {"cached_tokens": 768}
+
+        # 2) Single-token streaming prompt_token_ids: first and final frame coincide with both fields.
+        with client.stream("POST", "/v1/completions", json={
+            "model": "toy", "prompt_token_ids": [65] * 1025, "stream": True, "max_tokens": 1,
+        }) as stream:
+            assert stream.status_code == 200
+            frames = [line[6:] for line in stream.iter_lines() if line.startswith("data: ")]
+        chunks = [json.loads(line) for line in frames[:-1]]
+        assert len(chunks) == 1
+        assert chunks[0]["prompt_cached_tokens"] == 768
+        assert chunks[0]["usage"]["prompt_tokens_details"] == {"cached_tokens": 768}
+
+        # 3) Non-streaming chat completion carries OpenAI prompt_tokens_details.cached_tokens.
+        resp = client.post("/v1/chat/completions", json={
+            "model": "toy", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2,
+        })
+        assert resp.status_code == 200
+        assert resp.json()["usage"]["prompt_tokens_details"] == {"cached_tokens": 768}
+
+
+def test_pd_import_without_prompt_token_ids_streams_token_ids_and_skips_detok(
+    serving: tuple[str, ScriptScheduler],
+) -> None:
+    url, scheduler = serving
+    scheduler.text = "ab"
+    with httpx.Client(base_url=url, timeout=10) as client:
+        with client.stream("POST", "/v1/completions", json={
+            "model": "toy",
+            "stream": True,
+            "max_tokens": 2,
+            "skip_detokenize": True,
+            "pd_import": {
+                "transfer_id": "pd-room-1",
+                "attempt_id": 1,
+                "owner_addr": "tcp://127.0.0.1:19240",
+                "expected_prompt_len": 1025,
+                "emit_first_token": False,
+            },
+        }) as stream:
+            assert stream.status_code == 200
+            frames = [line[6:] for line in stream.iter_lines() if line.startswith("data: ")]
+    assert frames[-1] == "[DONE]"
+    chunks = [json.loads(line) for line in frames[:-1]]
+    assert len(chunks) == 2
+    assert chunks[0]["choices"][0]["token_ids"] == [ord("a")]
+    assert chunks[0]["choices"][0]["text"] == ""
+    assert chunks[1]["choices"][0]["token_ids"] == [ord("b")]
+    assert chunks[1]["choices"][0]["finish_reason"] == "length"
+    assert chunks[1]["usage"]["prompt_tokens"] == 1025
+    req = scheduler.new.get(timeout=2)
+    assert req.pd is not None and req.pd.imp is not None
+    assert req.pd.imp.synthetic_prompt is True
+    assert len(req.prompt) == 1025
+    assert list(req.prompt.values())[:4] == [1, 1, 1, 1]
+
+
+def test_stream_interval_ms_flushes_first_and_final_immediately_and_coalesces_middle(
+    serving: tuple[str, ScriptScheduler],
+) -> None:
+    url, scheduler = serving
+    scheduler.text = "abcdefghij"
+    with httpx.Client(base_url=url, timeout=10) as client:
+        with client.stream("POST", "/v1/completions", json={
+            "model": "toy",
+            "stream": True,
+            "max_tokens": 10,
+            "skip_detokenize": True,
+            "stream_interval_ms": 80,
+            "pd_import": {
+                "transfer_id": "pd-room-2",
+                "attempt_id": 1,
+                "owner_addr": "tcp://127.0.0.1:19240",
+                "expected_prompt_len": 32,
+                "emit_first_token": False,
+            },
+        }) as stream:
+            assert stream.status_code == 200
+            frames = [line[6:] for line in stream.iter_lines() if line.startswith("data: ")]
+    assert frames[-1] == "[DONE]"
+    chunks = [json.loads(line) for line in frames[:-1]]
+    assert chunks[0]["choices"][0]["token_ids"] == [ord("a")]
+    assert chunks[0]["choices"][0]["text"] == ""
+    assert len(chunks) < 10
+    all_tokens = [tok for ch in chunks for tok in ch["choices"][0]["token_ids"]]
+    assert all_tokens == [ord(c) for c in "abcdefghij"]
+    assert chunks[-1]["choices"][0]["finish_reason"] == "length"
+    assert chunks[-1]["usage"]["completion_tokens"] == 10
+

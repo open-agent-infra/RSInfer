@@ -46,10 +46,10 @@ class ChannelReader:
     def __init__(self, reader: ShmReader | TcpReader, address: StreamAddress, peer: HostId) -> None:
         self._reader, self.address, self.peer = reader, address, peer
 
-    def read(self, timeout: float | None = None) -> bytes | None:
-        """The next record, or ``None`` if none arrived within ``timeout``. A producer that
-        left is not an error: the reader waits for the next one."""
-        return self._reader.read(timeout)
+    def read(self, timeout: float | None = None, *, wake_check: Callable[[], bool] | None = None) -> bytes | None:
+        """The next record, or ``None`` if none arrived within ``timeout`` (or ``wake_check`` fired).
+        A producer that left is not an error: the reader waits for the next one."""
+        return self._reader.read(timeout, wake_check=wake_check)
 
     @property
     def generation(self) -> int:

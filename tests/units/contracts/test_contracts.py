@@ -48,7 +48,9 @@ def test_a_step_plan_round_trips_through_an_open_record() -> None:
     batch = BatchPlan(rows=Column.of("i32", [0, 1]), num_tokens=Column.of("i32", [2, 1]),
                       positions=Column.of("i32", [0, 5]), tokens=Column.of("i64", [11, 12]),
                       from_previous=Column.of("u8", [0, 1]), phase="mixed", bucket=0)
-    delta = RowDelta(added=[AddedRow(0, 42, SamplingParams(temperature=0.0, seed=3))])
+    delta = RowDelta(added=[AddedRow(0, 42, SamplingParams(temperature=0.0, seed=3,
+                                                       grammar='{"type":"structural_tag"}',
+                                                       grammar_stop_ids=(9,)), output_prefix=(17, 23))])
     ops = StateOps(assign=[StateAssign("kv.paged", Column.of("i32", [0, 1]), offsets, ids)],
                    copy=[StateCopy("gdn.slots", "after", Column.of("i32", [4]), Column.of("i32", [30]))])
     record = (RecordBuilder(STEP_PLAN, 17, rank=0).add(BatchPlan.SECTION, batch).add(RowDelta.SECTION, delta)
@@ -83,9 +85,12 @@ def test_units_may_import_the_contracts_and_the_contracts_pass_the_rules(tmp_pat
 
 REACHES: dict[str, set[str]] = {
     "columns": set(),
+    "cache": set(),  # scheduler <-> worker cache-transfer control
+    "pd": set(),  # PD disaggregation handoff & worker transfer control
+    "pd_router": set(),  # cluster PD router <-> registry / route / planner units
     "tensor": set(),
     "sampling": set(),
-    "requests": {"columns", "sampling"},  # frontend <-> scheduler
+    "requests": {"columns", "pd", "sampling"},  # frontend <-> scheduler
     "serving": set(),  # where the scheduler sends a frontend its tokens
     "records": {"columns", "sampling"},  # scheduler <-> worker
     "ledger": set(),  # scheduler -> its ledger
@@ -96,7 +101,6 @@ REACHES: dict[str, set[str]] = {
     "model": {"state", "tensor"},
     "plan": {"columns", "records", "sampling", "state", "tensor"},
     "execution": {"columns", "records", "sampling"},  # worker loop <-> executor
-    "cache": set(),  # scheduler's ledger <-> workers' host caches; executor and worker loop -> host cache
 }
 """Every contract module, and the other contract modules its imports reach (stage2-contract.md §3)."""
 

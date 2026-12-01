@@ -16,6 +16,7 @@ import msgspec
 
 from core.change.types import ChangeSet
 from core.common.ids import Identity
+from core.context.config import normalize_config_values
 from core.supervisor.topology import Topology
 
 _canonical = msgspec.msgpack.Encoder(order="sorted")
@@ -38,7 +39,7 @@ def apply_changeset(base: IdentityManifest, cs: ChangeSet) -> IdentityManifest:
             files[path] = h
     return IdentityManifest(
         files=files,
-        config={**base.config, **cs.config},
+        config={**normalize_config_values(base.config), **normalize_config_values(cs.config)},
         deps={**base.deps, **cs.deps},
         topology=cs.topology if cs.topology is not None else base.topology,
         artifacts={**base.artifacts, **cs.artifacts},

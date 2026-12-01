@@ -108,17 +108,44 @@ class PersistentBatch:
         return Tables(self.generation, dict(self.tensors))
 
     def check(self, delta: RowDelta, plan: BatchPlan) -> str:
-        if any(not 0 <= int(r) < self.max_rows for r in plan.rows.values()):
+        max_r = self.max_rows
+        max_ctx = self.max_context_len
+        d_toks = plan.draft_tokens if plan.phase == "decode" else 0
+        if not delta.full and not len(delta.removed) and not delta.added:
+            if self.rebuilt:
+                return "the persistent batch was rebuilt (or a step failed after changing it) and waits for a full delta"
+            rows_dict = self.rows
+            for r_raw, p_raw, n_raw, prev_raw in zip(
+                plan.rows.values(), plan.positions.values(), plan.num_tokens.values(), plan.from_previous.values(),
+                strict=True,
+            ):
+                r = int(r_raw)
+                if not 0 <= r < max_r:
+                    raise ValueError("plan row is outside batch.max_rows")
+                p = int(p_raw)
+                if p + int(n_raw) > max_ctx:
+                    raise ValueError("plan exceeds batch.max_context_len")
+                row = rows_dict.get(r)
+                if d_toks:
+                    at = row.committed if prev_raw and row is not None and row.committed is not None else p
+                    if at + d_toks > max_ctx:
+                        raise ValueError(f"row {r}'s verify window from {at} exceeds batch.max_context_len")
+                if row is None:
+                    return f"row {r} is not in the persistent batch"
+                if prev_raw and not row.has_previous:
+                    return f"row {r} names its previous token, which this batch does not have"
+            return ""
+        if any(not 0 <= int(r) < max_r for r in plan.rows.values()):
             raise ValueError("plan row is outside batch.max_rows")
-        if any(int(p) + int(n) > self.max_context_len
+        if any(int(p) + int(n) > max_ctx
                for p, n in zip(plan.positions.values(), plan.num_tokens.values(), strict=True)):
             raise ValueError("plan exceeds batch.max_context_len")
-        if plan.draft_tokens and plan.phase == "decode":  # the verify window, from where each row is
+        if d_toks:  # the verify window, from where each row is
             for r, p, prev in zip((int(x) for x in plan.rows.values()), plan.positions.values(),
                                   plan.from_previous.values(), strict=True):
                 row = self.rows.get(r)
                 at = row.committed if prev and row is not None and row.committed is not None else int(p)
-                if at + plan.draft_tokens > self.max_context_len:
+                if at + d_toks > max_ctx:
                     raise ValueError(f"row {r}'s verify window from {at} exceeds batch.max_context_len")
         if self.rebuilt and not delta.full:
             return "the persistent batch was rebuilt (or a step failed after changing it) and waits for a full delta"
@@ -197,7 +224,7 @@ class PersistentBatch:
     def _assign_batch(self, assign: StateAssign) -> None:
         if (self._expand_pages_on_device and assign.kind == PAGED_KIND
                 and assign.ids.dtype == "i32" and len(assign.ids) >= 64):
-            from kernels.page_assignment import assign_pages
+            from .page_assignment import assign_pages
 
             ids_mv = memoryview(assign.ids.data).cast("i")
             offsets_v = assign.offsets.values()

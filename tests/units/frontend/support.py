@@ -48,6 +48,8 @@ TUN = IpcTunables(peer_timeout_s=5.0, rpc_timeout_s=1.0, close_timeout_s=0.2)
 
 
 class ByteTokenizer:
+    vocab_size = 257
+
     @property
     def stop_token_ids(self) -> Sequence[int]:
         return [256]
@@ -74,6 +76,7 @@ class ScriptScheduler:
     def __init__(self, text: str = "你好，世界!", *, hold: bool = False, refuse: str = "") -> None:
         self.text, self.hold, self.refuse = text, hold, refuse
         self.identity = "v1"
+        self.cached_prefix_tokens = 0
         self.new: queue.Queue[NewRequest] = queue.Queue()
         self.aborts: queue.Queue[AbortRequest] = queue.Queue()
         self.ready, self.stopping = threading.Event(), threading.Event()
@@ -119,7 +122,8 @@ class ScriptScheduler:
                             emit(TokenEvents(self.identity, Column.of("i64", [rid]), Column.of("i32", [0, 0]),
                                              Column.of("i64", []), {rid: "abort"}, {rid: self.refuse}))
                             continue
-                        table.add(request, route=route).unwrap()
+                        entry = table.add(request, route=route).unwrap()
+                        entry.cached_prefix_tokens = self.cached_prefix_tokens
                         replies[request.request] = [*self.text.encode(), 256]
                     for abort in requests.abort:
                         self.aborts.put(abort)

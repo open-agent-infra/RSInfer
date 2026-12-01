@@ -68,7 +68,7 @@ class Group:
         return out, counts
 
     def reduce(self, tensor: torch.Tensor) -> torch.Tensor:
-        """The sum of the ranks' ``tensor`` (the same shape on every rank; fp32 or an integer type)."""
+        """The sum of the ranks' ``tensor`` (the same shape on every rank)."""
         if self.size == 1:
             return tensor
         self.collectives += 1
@@ -76,9 +76,10 @@ class Group:
             out = tensor.clone()
             dist.all_reduce(out, group=self.device_group)
             return out
-        out = tensor.cpu().clone()
+        orig_dtype = tensor.dtype
+        out = tensor.cpu().float() if orig_dtype in (torch.bfloat16, torch.float16) else tensor.cpu().clone()
         dist.all_reduce(out)
-        return out.to(tensor.device)
+        return out.to(device=tensor.device, dtype=orig_dtype)
 
     def _all_gather(self, tensor: torch.Tensor) -> torch.Tensor:
         """``[size * n, ...]``: every rank's ``tensor`` ``[n, ...]``, in rank order."""

@@ -13,7 +13,7 @@ ledger per domain, ``ledger.domains@1``, a list of these; every one of them is t
 """
 
 from collections.abc import Mapping, Sequence
-from typing import NamedTuple, Protocol
+from typing import Any, NamedTuple, Protocol
 
 
 class Admitted(NamedTuple):
@@ -42,6 +42,10 @@ class Reserved(NamedTuple):
 
 
 class Ledger(Protocol):
+    def kv_token_capacity(self) -> tuple[int, int] | None:
+        """Total and currently unallocated KV token slots; unknown until workers report capacity."""
+        ...
+
     def prefill_end(self, start: int, end: int, prompt_len: int) -> int:
         """Stop at an earlier checkpoint if the ledger needs the state there."""
         ...
@@ -133,18 +137,33 @@ class Ledger(Protocol):
         """Invariant violations; empty when consistent."""
         ...
 
-    def poll(self) -> bool:
-        """Take what the lower tiers of the prefix cache answered (doc/specs/2026-11-27-hicache.md);
-        whether anything changed. Called every turn of the scheduler's loop; never waits."""
-        ...
 
-    def defer(self, request: int, prompt: Sequence[int]) -> bool:
-        """Whether the waiting ``request`` waits before it is admitted: a longer prefix of ``prompt``
-        than the GPU cache holds is on its way from a lower tier. Asked every time the request could
-        be admitted; the first time may start bringing it up."""
-        ...
+class LedgerTierFactory(Protocol):
+    """Optional multi-tier ledger extension (``ledger.tier@1``, e.g. HiCache L2/L3).
+
+    Provided by feature packages (such as ``packages/features/hicache``) and consumed optionally by
+    ``core.state.alloc`` so core allocation has zero hardcoded dependency on feature config keys.
+    """
 
     @property
-    def pending(self) -> bool:
-        """Copies or transfers with the lower tiers in flight: a change waits for them."""
+    def enabled(self) -> bool: ...
+
+    @property
+    def event_namespace(self) -> str: ...
+
+    def make_ledger(
+        self,
+        domain: int,
+        declarations: Sequence[Any],
+        *,
+        domains: int,
+        workers_count: int,
+        radix_cache: bool,
+        track_interval: int,
+        max_states_per_path: int,
+        protect_roots: bool,
+        replay_tokens: int,
+        publisher: Any,
+    ) -> Any:
+        """Build one tiered ledger for ``domain`` (must implement ``Ledger`` and optional ``close()``)."""
         ...

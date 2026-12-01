@@ -48,11 +48,16 @@ class Holder:
         self.asleep = asleep
         self.sizes: dict[str, int] = {}
 
-    def size(self, states: Sequence[StateDecl], weights_bytes: int) -> Mapping[str, int]:
+    def size(self, states: Sequence[StateDecl], weights_bytes: int,
+             *, extra_item_bytes: Mapping[str, int] | None = None,
+             fixed_items: Mapping[str, int] | None = None) -> Mapping[str, int]:
         kinds: dict[str, list[StateDecl]] = {}
         for d in states:
             kinds.setdefault(d.kind, []).append(d)
-        per_item = {kind: item_bytes(decls) for kind, decls in kinds.items()}
+        per_item = {
+            kind: item_bytes(decls) + (extra_item_bytes.get(kind, 0) if extra_item_bytes else 0)
+            for kind, decls in kinds.items()
+        }
         if self.asleep:
             self.sizes = dict.fromkeys(kinds, 1)
             print(f"core.state.holder: asleep (holder.sleep): one item of each of {sorted(kinds)}", file=sys.stderr,
@@ -64,11 +69,20 @@ class Holder:
         budget -= sum(per_item.values())  # the padding item of every kind
         slot_bytes = sum(per_item[k] for k in slot_kinds)
         page_bytes = sum(per_item[k] for k in paged_kinds)
-        slots = 0
-        if slot_kinds:
-            slots = self.max_slots or int(budget * self.state_ratio / (1 + self.state_ratio)) // slot_bytes
-        pages = (budget - slots * slot_bytes) // page_bytes if paged_kinds else 0
-        if (slot_kinds and slots < 1) or (paged_kinds and pages < 1):
+        fixed_slot = [fixed_items[k] for k in slot_kinds if fixed_items and fixed_items.get(k, 0) > 0]
+        fixed_page = [fixed_items[k] for k in paged_kinds if fixed_items and fixed_items.get(k, 0) > 0]
+        slots = max(fixed_slot) if (slot_kinds and fixed_slot) else 0
+        pages = max(fixed_page) if (paged_kinds and fixed_page) else 0
+        if slot_kinds and not fixed_slot:
+            if fixed_page:
+                rem = budget - pages * page_bytes
+                slots = self.max_slots or (rem // slot_bytes)
+            else:
+                slots = self.max_slots or int(budget * self.state_ratio / (1 + self.state_ratio)) // slot_bytes
+        if paged_kinds and not fixed_page:
+            pages = (budget - slots * slot_bytes) // page_bytes
+        total_used = slots * slot_bytes + pages * page_bytes
+        if (slot_kinds and slots < 1) or (paged_kinds and pages < 1) or total_used > budget:
             source = "holder.cpu_bytes" if self.cpu else (
                 f"{self.mem_fraction} of {self.device_bytes / 2**30:.1f} GiB less {weights_bytes / 2**30:.2f} GiB of weights")
             raise RuntimeError(f"the states do not fit: {budget / 2**30:.2f} GiB for them ({source}); a slot takes "

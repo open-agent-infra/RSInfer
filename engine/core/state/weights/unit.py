@@ -18,7 +18,9 @@ vLLM's level-2 sleep does; contents a ``refit`` put there are gone then.
 from __future__ import annotations
 
 import glob
+import hashlib
 import os
+import struct
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -45,6 +47,66 @@ def safetensors_files(path: str) -> list[str]:
     if not files:
         raise FileNotFoundError(f"no *.safetensors in {path}")
     return files
+
+
+_DIGEST_CHUNK_WORDS = 1 << 20  # 8 MiB per int64 chunk on CPU/GPU -> bounded scratch memory.
+_DIGEST_K1 = 0x517CC1B727220A95  # Signed int64 odd mixing constant (< 2^63).
+_DIGEST_K2 = 0x2545F4914F6CDD1D  # Signed int64 odd mixing constant (< 2^63).
+
+
+def _tensor_content_digest(tensors: Mapping[str, torch.Tensor]) -> str:
+    """Fast, cross-instance deterministic full-content digest over loaded weight tensors.
+
+    Computes exact wrapping 64-bit integer position-mixed checksums directly on each tensor's
+    device (HBM speed on GPU, RAM speed on CPU, zero extra disk I/O, <= 8 MiB scratch) and
+    folds all per-tensor checksums with SHA-256. Because two's-complement int64 addition,
+    multiplication, XOR, and shifts are exact regardless of parallel reduction order, identical
+    weights yield the exact same digest across CPU/CUDA and across different mount paths while
+    flipping even a single byte in any weight tensor changes the digest.
+    """
+    h = hashlib.sha256()
+    h.update(b"tensors-v1\x00")
+    pos_cache: dict[torch.device, torch.Tensor] = {}
+    for name in sorted(tensors):
+        t = tensors[name]
+        h.update(f"{name}:{tuple(t.shape)}:{t.dtype}\x00".encode())
+        if t.numel() == 0 or t.device.type == "meta":
+            continue
+        raw = t.detach().contiguous().reshape(-1).view(torch.uint8)
+        n = int(raw.numel())
+        rem = n & 7
+        if rem:
+            pad = torch.zeros(8 - rem, dtype=torch.uint8, device=raw.device)
+            raw = torch.cat((raw, pad), dim=0)
+        words = raw.view(torch.int64)
+        total_words = int(words.numel())
+        dev = words.device
+        h.update(struct.pack("<Q", n))
+        base_pos = pos_cache.get(dev)
+        if base_pos is None:
+            base_pos = torch.arange(1, min(total_words, _DIGEST_CHUNK_WORDS) + 1, dtype=torch.int64, device=dev)
+            pos_cache[dev] = base_pos
+        elif int(base_pos.numel()) < min(total_words, _DIGEST_CHUNK_WORDS):
+            base_pos = torch.arange(1, min(total_words, _DIGEST_CHUNK_WORDS) + 1, dtype=torch.int64, device=dev)
+            pos_cache[dev] = base_pos
+        for start in range(0, total_words, _DIGEST_CHUNK_WORDS):
+            chunk = words[start : start + _DIGEST_CHUNK_WORDS]
+            clen = int(chunk.numel())
+            pos = base_pos[:clen] if start == 0 else base_pos[:clen] + start
+            s1 = int(chunk.sum(dtype=torch.int64).item())
+            s2 = int(((chunk ^ (pos * _DIGEST_K1)) * _DIGEST_K2).sum(dtype=torch.int64).item())
+            s3 = int(((chunk * pos) ^ (chunk >> 17)).sum(dtype=torch.int64).item())
+            h.update(struct.pack("<qqq", s1, s2, s3))
+    return h.hexdigest()[:16]
+
+
+def _dummy_content_digest(seed: int, decls: Mapping[str, WeightDecl]) -> str:
+    h = hashlib.sha256()
+    h.update(f"dummy-v1:{seed}\x00".encode())
+    for name in sorted(decls):
+        d = decls[name]
+        h.update(f"{name}:{d.shape}:{d.format}\x00".encode())
+    return h.hexdigest()[:16]
 
 
 def safetensors_weights_iterator(hf_weights_files: Sequence[str], wants: Callable[[str], bool] | None = None,
@@ -121,8 +183,52 @@ class WeightStore:
     loaded_from: str = ""
     source: str = ""
     """What ``fill`` last read: a checkpoint path, or ``""`` for the dummy weights."""
+    _content_digest: str = ""
+    """Lazily computed deterministic content digest over loaded weight tensors (0 startup cost when unused)."""
+    _filtered_digests: dict[tuple[str, ...], str] = field(default_factory=dict[tuple[str, ...], str])
+    """Lazily computed digests excluding specified weight prefixes (e.g. ``('mtp.',)`` for heterogeneous PD)."""
     asleep: bool = False
     """``holder.sleep``: declared tensors take no memory (the meta device), and nothing is loaded."""
+
+    @property
+    def content_digest(self) -> str:
+        """Lazy cross-instance deterministic digest of loaded weight contents (zero disk re-read)."""
+        if not self.loads or self.asleep:
+            return ""
+        if not self._content_digest:
+            if self.source and self.tensors:
+                self._content_digest = _tensor_content_digest(self.tensors)
+            elif self.tensors:
+                self._content_digest = _dummy_content_digest(self.seed, self.decls)
+        return self._content_digest
+
+    @content_digest.setter
+    def content_digest(self, value: str) -> None:
+        self._content_digest = value
+        if not value:
+            self._filtered_digests.clear()
+
+    def content_digest_excluding(self, prefixes: Sequence[str] = ()) -> str:
+        """Lazy deterministic digest over loaded weights excluding names starting with ``prefixes``."""
+        if not self.loads or self.asleep:
+            return ""
+        norm = tuple(sorted({str(p) for p in prefixes if p}))
+        if not norm:
+            return self.content_digest
+        cached = self._filtered_digests.get(norm)
+        if cached:
+            return cached
+        if self.source and self.tensors:
+            kept = {k: v for k, v in self.tensors.items() if not k.startswith(norm)}
+            digest = _tensor_content_digest(kept)
+        elif self.tensors:
+            kept_decls = {k: v for k, v in self.decls.items() if not k.startswith(norm)}
+            digest = _dummy_content_digest(self.seed, kept_decls)
+        else:
+            digest = ""
+        if digest:
+            self._filtered_digests[norm] = digest
+        return digest
 
     @property
     def version(self) -> str:
@@ -182,7 +288,8 @@ class WeightStore:
             # and which rows of one (``weight_rows``).
             owner = getattr(loaders[0], "__self__", None)
             wants, rows = getattr(owner, "wants_weight", None), getattr(owner, "weight_rows", None)
-            loaded = loaders[0](safetensors_weights_iterator(safetensors_files(path), wants, rows), self.tensors)
+            files = safetensors_files(path)
+            loaded = loaders[0](safetensors_weights_iterator(files, wants, rows), self.tensors)
             missing = sorted(set(self.decls) - loaded)
             if missing:
                 raise RuntimeError(f"the checkpoint at {path} has no weights for {missing[:8]}")
@@ -190,6 +297,8 @@ class WeightStore:
         else:
             initialize_dummy_weights(self.tensors, seed=self.seed)
             self.loaded_from = f"dummy:{self.seed}"
+        self._content_digest = ""
+        self._filtered_digests.clear()
         self.source = path
         self.filled = set(self.decls)
         self.loads += 1
@@ -204,6 +313,8 @@ class WeightStore:
             self.platform.free(buf)
         self.buffers_.clear()
         self.tensors.clear()
+        self._content_digest = ""
+        self._filtered_digests.clear()
 
 
 class Refit:
@@ -218,6 +329,8 @@ class Refit:
         self.store = store
         self.path = ""
         self.previous: tuple[str, int, str] | None = None
+        self._previous_digest: str = ""
+        self._previous_filtered_digests: dict[tuple[str, ...], str] = {}
 
     def prepare(self, args: dict[str, Any]) -> None:
         self.path = str(args.get("path", self.store.path))
@@ -228,17 +341,25 @@ class Refit:
     def execute(self, args: dict[str, Any]) -> None:
         s = self.store
         self.previous = (s.source, s.loads, s.loaded_from)
+        self._previous_digest = s._content_digest
+        self._previous_filtered_digests = dict(s._filtered_digests)
         s.fill(self.path)
 
     def commit(self) -> None:
         self.previous = None
+        self._previous_digest = ""
+        self._previous_filtered_digests.clear()
 
     def abort(self) -> None:
         if self.previous is not None:
             source, loads, loaded_from = self.previous
             self.store.fill(source)
             self.store.loads, self.store.loaded_from = loads, loaded_from
+            self.store.content_digest = self._previous_digest
+            self.store._filtered_digests = dict(self._previous_filtered_digests)
             self.previous = None
+            self._previous_digest = ""
+            self._previous_filtered_digests.clear()
 
 
 class Unit:

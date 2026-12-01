@@ -11,6 +11,8 @@ from core.context.config import (
     ConfigTypeError,
     ConfigView,
     UndeclaredConfigKey,
+    canonical_config_key,
+    normalize_config_values,
     plan_scope,
     read_phase,
 )
@@ -30,6 +32,8 @@ __all__ = [
     "RuntimeFlags",
     "UndeclaredConfigKey",
     "ValueDep",
+    "canonical_config_key",
+    "normalize_config_values",
     "observe_values",
     "plan_scope",
     "read_phase",
