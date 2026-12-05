@@ -1,7 +1,8 @@
 """``ledger@1``: joint admission over every state kind, from #22, or, with ``alloc.radix_cache``
 (the default, as SGLang's), the prefix cache of ``radix.py`` (doc/specs/prefix-cache.md), and with
 ``hicache.capacity_bytes`` the workers' host memory and a shared store under it (``hierarchy.py``,
-doc/specs/2026-11-27-hicache.md).
+doc/specs/2026-11-27-hicache.md); with ``pd.mode``, a prefill or decode engine of a disaggregated pair
+(``disagg.py``, doc/specs/2026-11-27-pd-disaggregation.md).
 
 Each kind's ``Pool`` keeps its own ids; a request is admitted only when every kind has what it
 needs, and what one kind gave is given back at once when another refuses (§5.3). No tensors and
@@ -25,9 +26,10 @@ from core.contracts.ledger import Admitted, Reserved
 from core.contracts.state import StateDecl
 
 from .cache_client import CacheClient
+from .disagg import DisaggLedger
 from .hierarchy import HierarchicalLedger
 from .pool import Pool
-from .radix import RadixLedger
+from .radix import NOT_PAIRED, RadixLedger
 
 
 class JointLedger:
@@ -134,6 +136,9 @@ class JointLedger:
     def pending(self) -> bool:
         return False
 
+    def pair(self, request: int, room: int, bootstrap: str, prompt: Sequence[int]) -> str:
+        return NOT_PAIRED
+
 
 def check_page_size(declarations: Sequence[StateDecl], page_size: int) -> None:
     """The ledger counts KV pages of the size the worker's store has (``state.kv.page_size``); a
@@ -163,34 +168,49 @@ class Unit:
         if config["hicache.backup_interval_tokens"] < 0:
             raise ValueError(f"hicache.backup_interval_tokens = {config['hicache.backup_interval_tokens']} must be "
                              "0 (every checkpoint) or positive")
-        workers = msgspec.convert(config["sched.workers"], list[ProcId]) if tiers else []
-        if tiers and (not workers or len(workers) % domains):
+        mode = config["pd.mode"]
+        if mode and not config["alloc.radix_cache"]:
+            raise ValueError(f"pd.mode = {mode!r} hands prompts' checkpoints over through the prefix cache: it "
+                             "needs alloc.radix_cache = true")
+        if mode and domains != 1:
+            raise ValueError(f"pd.mode = {mode!r} takes one scheduling domain (sched.domains = {domains})")
+        workers = msgspec.convert(config["sched.workers"], list[ProcId]) if tiers or mode else []
+        if (tiers or mode) and (not workers or len(workers) % domains):
             raise ValueError(f"sched.domains = {domains} does not divide the {len(workers)} worker(s) of sched.workers")
 
-        def ledger(domain: int) -> JointLedger | RadixLedger | HierarchicalLedger:
+        def ledger(domain: int) -> JointLedger | RadixLedger | HierarchicalLedger | DisaggLedger:
             if not config["alloc.radix_cache"]:
                 return JointLedger(declarations)
             radix = RadixLedger(declarations, track_interval=config["alloc.mamba_track_interval"],
                                 max_states_per_path=config["alloc.mamba_max_states_per_path"],
                                 replay_tokens=config["alloc.prefix_replay_tokens"])
-            if not tiers:
+            if not tiers and not mode:
                 return radix
             channels = ctx.get("proc.streams@1")
             if channels is None:
-                raise RuntimeError("the hierarchical cache talks to the workers over proc.streams@1, which this "
-                                   "process lacks")
+                raise RuntimeError("the hierarchical cache and pd.mode talk to the workers over proc.streams@1, "
+                                   "which this process lacks")
             per = len(workers) // domains
             ranks = list(range(domain * per, (domain + 1) * per))
             client = CacheClient(ranks, [channels.writer(workers[r], COMMANDS) for r in ranks],
                                  [channels.reader(replies(r), workers[r].host) for r in ranks],
                                  timeout_s=config["hicache.rpc_timeout_s"])
-            return HierarchicalLedger(radix, client, namespace=config["hicache.namespace"],
-                                      min_restore_tokens=config["hicache.min_restore_tokens"],
-                                      restore_timeout_s=config["hicache.restore_timeout_s"],
-                                      probe_timeout_s=config["hicache.probe_timeout_s"],
-                                      remote=bool(config["hicache.storage"]),
-                                      probe_max_keys=config["hicache.probe_max_keys"],
-                                      backup_interval_tokens=config["hicache.backup_interval_tokens"])
+            inner: RadixLedger | HierarchicalLedger = radix
+            if tiers:
+                inner = HierarchicalLedger(radix, client, namespace=config["hicache.namespace"],
+                                           min_restore_tokens=config["hicache.min_restore_tokens"],
+                                           restore_timeout_s=config["hicache.restore_timeout_s"],
+                                           probe_timeout_s=config["hicache.probe_timeout_s"],
+                                           remote=bool(config["hicache.storage"]),
+                                           probe_max_keys=config["hicache.probe_max_keys"],
+                                           backup_interval_tokens=config["hicache.backup_interval_tokens"])
+            if not mode:
+                return inner
+            disagg = DisaggLedger(inner, radix, client, mode=mode, bootstrap_port=config["pd.bootstrap_port"],
+                                  bootstrap_bind=config["pd.bootstrap_bind"],
+                                  bootstrap_host=config["pd.bootstrap_host"], timeout_s=config["pd.timeout_s"])
+            ctx.effect(lambda: disagg.close, label="pd bootstrap sockets")
+            return disagg
 
         # One ledger per scheduling domain: a domain's ranks hold its requests' items, and what one
         # domain's prefix cache keeps is on its own ranks only.

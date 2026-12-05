@@ -28,7 +28,15 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from core.contracts.columns import Column
-from core.contracts.requests import ENDED_BY_CHANGE, AbortRequest, FinishReason, NewRequest, Requests, TokenEvents
+from core.contracts.requests import (
+    ENDED_BY_CHANGE,
+    AbortRequest,
+    Disagg,
+    FinishReason,
+    NewRequest,
+    Requests,
+    TokenEvents,
+)
 from core.contracts.sampling import SamplingParams
 from frontend.interfaces import Detokenizer, Message, TextStream, Tokenizer
 from frontend.transport import Channel
@@ -61,6 +69,24 @@ class OpenAICompletionRequest(BaseModel):
     frequency_penalty: float = 0.0
     ignore_eos: bool = False
     seed: int | None = Field(default=None, ge=-(2**63), lt=2**63)
+    bootstrap_host: str | None = None
+    """Prefill/decode disaggregation: host of the prefill engine's bootstrap socket."""
+    bootstrap_port: int | None = Field(default=None, ge=1, lt=65536)
+    bootstrap_room: int | None = Field(default=None, ge=0, lt=2**63)
+
+
+def _disagg(request: OpenAICompletionRequest) -> Disagg | None:
+    """Bootstrap fields are all set or all absent (SGLang's ``bootstrap_*``)."""
+    fields = (request.bootstrap_host, request.bootstrap_port, request.bootstrap_room)
+    if all(v is None for v in fields):
+        return None
+    if any(v is None for v in fields):
+        raise HTTPException(400, "bootstrap_host, bootstrap_port and bootstrap_room must be set together")
+    host, port, room = request.bootstrap_host, request.bootstrap_port, request.bootstrap_room
+    assert host is not None and port is not None and room is not None
+    if not host:
+        raise HTTPException(400, "bootstrap_host must not be empty")
+    return Disagg(room, f"{host}:{port}")
 
 
 @dataclass
@@ -262,6 +288,7 @@ class FrontendManager:
             raise HTTPException(400, "tokenized prompt must not be empty")
         if len(self.states) >= self.max_requests:
             raise HTTPException(503, "frontend request capacity reached")
+        disagg = _disagg(request)
         uid = self.uid_counter
         self.uid_counter += 1
         self.ack_map[uid], self.event_map[uid] = [], asyncio.Event()
@@ -269,7 +296,8 @@ class FrontendManager:
         self.states[uid] = RequestState(self.detokenizer.open(stops), len(prompt), identity, identities=[identity])
         new = NewRequest(uid, Column.of("i64", prompt),
                          SamplingParams(request.temperature, request.top_p, request.top_k, request.seed),
-                         request.max_tokens, [] if request.ignore_eos else list(self.tokenizer.stop_token_ids))
+                         request.max_tokens, [] if request.ignore_eos else list(self.tokenizer.stop_token_ids),
+                         disagg)
         try:
             sent = await self.channel.send(Requests(new=[new]))
         except asyncio.CancelledError:

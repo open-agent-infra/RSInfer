@@ -148,3 +148,9 @@ class Ledger(Protocol):
     def pending(self) -> bool:
         """Copies or transfers with the lower tiers in flight: a change waits for them."""
         ...
+
+    def pair(self, request: int, room: int, bootstrap: str, prompt: Sequence[int]) -> str:
+        """The new ``request`` is one half of a prefill/decode pair (``Disagg``,
+        doc/specs/2026-11-27-pd-disaggregation.md): a prefill engine computes ``prompt`` and hands it to
+        the decode engine, which waits for it (``defer``). ``""``, or why this ledger cannot take it."""
+        ...

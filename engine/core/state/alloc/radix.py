@@ -55,6 +55,7 @@ STATES_PER_REQUEST = 3
 """``MAMBA_CACHE_SIZE_MAX_RUNNING_REQUESTS_RATIO`` (kv_cache_configurator.py)."""
 TRACKING_SLOTS = 2
 """``get_mamba_tracking_slots`` with the overlap schedule."""
+NOT_PAIRED = "this engine is neither a prefill nor a decode engine (pd.mode): it takes no bootstrap_room"
 
 
 class Node:
@@ -802,7 +803,17 @@ class RadixLedger:
             return None
         return h.prev_seqlen, 1 - h.last_idx
 
-    # ---------------------------------------------------------------- lower tiers (hierarchy.py)
+    # ---------------------------------------------------------------- lower tiers (hierarchy.py, disagg.py)
+
+    def mark(self, request: int, position: int) -> None:
+        """Keep the admitted ``request``'s state at ``position`` (a multiple of the grid, past where it
+        starts) for the cache, as the branching point is kept: a prefill engine needs its checkpoint
+        there to hand the prompt to its decode engine."""
+        h = self.holdings[request]
+        if position % self.grid or position <= h.position:
+            raise ValueError(f"a checkpoint at {position}: not on the grid of {self.grid}, or not ahead of "
+                             f"{h.position}")
+        h.branching = position
 
     def lease(self, node: Node, pages: int = 0, slot: bool = False) -> Lease | None:
         """Lock ``node``, and take ``pages`` pages and a slot (evicting as admissions do) for a
@@ -858,6 +869,9 @@ class RadixLedger:
     @property
     def pending(self) -> bool:
         return False
+
+    def pair(self, request: int, room: int, bootstrap: str, prompt: Sequence[int]) -> str:
+        return NOT_PAIRED
 
     # ---------------------------------------------------------------- checks
 

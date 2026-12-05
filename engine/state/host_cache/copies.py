@@ -13,11 +13,26 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 import torch
 
-from .direct_pool import DirectPool, runs
+from .direct_pool import runs
+
+
+class Regions(Protocol):
+    """Host memory with a region ``[slots, segment elements]`` per segment: a ``DirectPool``, or a
+    ``Staging`` of one transfer."""
+
+    @property
+    def regions(self) -> Sequence[torch.Tensor]: ...
+
+
+@dataclass(frozen=True)
+class Staging:
+    """Host memory of one transfer: a region per segment, slot ``i`` the ``i``-th item moved."""
+
+    regions: Sequence[torch.Tensor]
 
 
 @dataclass(frozen=True)
@@ -27,7 +42,7 @@ class Job:
     views: Sequence[torch.Tensor]
     items: Sequence[int]
     """Ledger item ids: row ``i + 1`` of every view."""
-    pool: DirectPool
+    pool: Regions
     slots: Sequence[int]
 
 

@@ -944,6 +944,9 @@ class Scheduler:
                 continue
             if self._ready and (why := self._too_long(self._extent(len(new.prompt), new.max_tokens))):
                 self._error(added.value, why)
+            elif new.disagg is not None and (why := self.ledgers[0].pair(
+                    new.request, new.disagg.room, new.disagg.bootstrap, added.value.prompt_tokens)):
+                self._error(added.value, why)
         for abort in requests.abort:
             request = self.table.get(abort.request)
             if request is None or request.route != route:

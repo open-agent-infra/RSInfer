@@ -8,7 +8,8 @@ entry = "core.state.alloc.unit:Unit"
 services = ["ledger@1", "ledger.domains@1"]
 
 [requires]
-# The control streams to the workers' host caches (hierarchy.py), with hicache.capacity_bytes only.
+# The control streams to the workers' host caches (hierarchy.py, disagg.py), with hicache.capacity_bytes
+# or pd.mode only.
 optional = ["proc.streams@1"]
 
 [state]
@@ -16,7 +17,7 @@ drain_on_reload = true
 
 [reads]
 config = ["state.kv.page_size", "spec.algorithm", "spec.num_draft_tokens", "sched.domains", "sched.workers",
-          "hicache.capacity_bytes", "hicache.storage", "hicache.namespace"]
+          "hicache.capacity_bytes", "hicache.storage", "hicache.namespace", "pd.mode"]
 
 [config]
 "alloc.states" = { type = "list", default = [], binding = "startup", doc = "The model's StateDecl records, as the worker's storage units get them: request pages and request slots." }
@@ -30,3 +31,7 @@ config = ["state.kv.page_size", "spec.algorithm", "spec.num_draft_tokens", "sche
 "hicache.rpc_timeout_s" = { type = "float", default = 30.0, binding = "startup", doc = "A worker that has not answered a host cache command in this long is asked again (the same command); nothing is given up on time alone." }
 "hicache.probe_max_keys" = { type = "int", default = 4096, binding = "startup", doc = "Checkpoints of one prompt the shared store is asked about at most, longest first." }
 "hicache.backup_interval_tokens" = { type = "int", default = 8192, binding = "startup", doc = "Back up a request's checkpoint to host memory when it is at least this many tokens past the request's last backup; the branching point (a shared prefix) and the request's last checkpoint are always backed up. Each checkpoint carries a slot state of its own (100 MiB and more for a large GDN model); 0 backs up every checkpoint." }
+"pd.bootstrap_port" = { type = "int", default = 0, binding = "startup", doc = "SGLang's --disaggregation-bootstrap-port: the scheduler's port for the other engine's scheduler (where to write, what failed)." }
+"pd.bootstrap_bind" = { type = "str", default = "*", binding = "startup", doc = "The interface pd.bootstrap_port listens on." }
+"pd.bootstrap_host" = { type = "str", default = "", binding = "startup", doc = "Where the other engine reaches this scheduler; empty: POD_IP, HOST_IP, else this host's name." }
+"pd.timeout_s" = { type = "float", default = 30.0, binding = "startup", doc = "How long a decode request waits for its prompt's checkpoint before it computes the prompt itself, and a prefill engine keeps a checkpoint for a decode engine that has not said where to write it." }

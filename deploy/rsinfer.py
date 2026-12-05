@@ -197,6 +197,36 @@ def worker(rank: int) -> dict[str, Any]:
     return {**WORKER, "index": rank}
 
 
+PD_FLAGS = ("disaggregation_bootstrap_port", "disaggregation_bootstrap_host", "disaggregation_transfer_backend",
+            "disaggregation_ib_device", "disaggregation_transfer_port", "disaggregation_transfer_host",
+            "disaggregation_timeout")
+
+
+def pd_config(args: argparse.Namespace) -> dict[str, Any]:
+    """``--disaggregation-*``. The other flags mean nothing without ``--disaggregation-mode``: given alone
+    they are an error rather than settings silently unused."""
+    if not args.disaggregation_mode:
+        given = ["--" + f.replace("_", "-") for f in PD_FLAGS if getattr(args, f) is not None]
+        if given:
+            raise SystemExit(f"{', '.join(given)} need --disaggregation-mode prefill or decode")
+        return {"pd.mode": ""}
+    if args.disable_radix_cache:
+        raise SystemExit("--disaggregation-mode hands prompts' checkpoints over through the prefix cache: not with "
+                         "--disable-radix-cache")
+    backend = args.disaggregation_transfer_backend or ("mooncake" if args.device == "cuda" else "stream")
+    if args.disaggregation_ib_device and backend != "mooncake":
+        raise SystemExit("--disaggregation-ib-device is for --disaggregation-transfer-backend mooncake")
+    return {"pd.mode": args.disaggregation_mode,
+            "pd.bootstrap_port": 8998 if args.disaggregation_bootstrap_port is None else args.disaggregation_bootstrap_port,
+            "pd.bootstrap_host": args.disaggregation_bootstrap_host or "",
+            "pd.timeout_s": 30.0 if args.disaggregation_timeout is None else args.disaggregation_timeout,
+            "pd.transfer_backend": backend,
+            "pd.transfer_protocol": "rdma" if args.disaggregation_ib_device else "tcp",
+            "pd.ib_device": args.disaggregation_ib_device or "",
+            "pd.transfer_port": 9100 if args.disaggregation_transfer_port is None else args.disaggregation_transfer_port,
+            "pd.transfer_host": args.disaggregation_transfer_host or ""}
+
+
 def hicache_config(args: argparse.Namespace) -> dict[str, Any]:
     """``--hicache-*``. The shared store sits under host memory: without ``--hicache-size`` there is
     neither, so asking for one alone is an error rather than a cache silently off."""
@@ -276,6 +306,8 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         "alloc.radix_cache": not args.disable_radix_cache,
         # the prefix cache's host and shared tiers
         **hicache_config(args),
+        # prefill/decode disaggregation
+        **pd_config(args),
         # speculation (doc/specs/mtp.md), SGLang's flags
         "spec.algorithm": SPEC_ALGORITHMS[args.speculative_algorithm.upper()] if args.speculative_algorithm else "",
         "spec.num_steps": args.speculative_num_steps, "spec.eagle_topk": args.speculative_eagle_topk,
@@ -659,6 +691,26 @@ def _serve_options(s: argparse.ArgumentParser) -> None:
     tiers.add_argument("--hicache-storage-backend", choices=["mooncake"],
                        help="the shared tier below host memory (hicache.storage)")
     tiers.add_argument("--hicache-mooncake-master", default="", help="host:port of mooncake_master")
+    pd = s.add_argument_group("prefill/decode disaggregation (doc/specs/2026-11-27-pd-disaggregation.md; SGLang's flags)")
+    pd.add_argument("--disaggregation-mode", choices=["prefill", "decode"],
+                    help="this engine is the prefill or the decode half of a pair a router sends to (pd.mode)")
+    pd.add_argument("--disaggregation-bootstrap-port", type=int,
+                    help="the scheduler's port for the other engine's scheduler (pd.bootstrap_port); default 8998")
+    pd.add_argument("--disaggregation-bootstrap-host",
+                    help="where the other engine reaches this one (pd.bootstrap_host); default this host")
+    pd.add_argument("--disaggregation-transfer-backend", choices=["mooncake", "stream"],
+                    help="how checkpoints go between the workers (pd.transfer_backend): mooncake (the decode worker "
+                         "reads the prefill worker's GPU memory with Mooncake's Transfer Engine), the default on "
+                         "CUDA; stream (through host memory over ZMQ), the default on the CPU")
+    pd.add_argument("--disaggregation-ib-device",
+                    help="RDMA devices for the Transfer Engine, e.g. mlx5_0 (pd.ib_device, pd.transfer_protocol = "
+                         "rdma); without it, TCP")
+    pd.add_argument("--disaggregation-transfer-port", type=int,
+                    help="each worker listens on this plus its rank (pd.transfer_port); default 9100")
+    pd.add_argument("--disaggregation-transfer-host",
+                    help="where the other engine's workers reach this one's (pd.transfer_host); default this host")
+    pd.add_argument("--disaggregation-timeout", type=float,
+                    help="seconds a decode request waits for its prompt's checkpoint (pd.timeout_s); default 30")
     spec = s.add_argument_group("speculative decoding (doc/specs/mtp.md; SGLang's flags)")
     spec.add_argument("--speculative-algorithm", choices=sorted(SPEC_ALGORITHMS) + sorted(a.lower() for a in SPEC_ALGORITHMS),
                       help="the model's MTP layer drafts (spec.algorithm); off without it")

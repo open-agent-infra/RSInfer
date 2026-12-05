@@ -58,7 +58,7 @@ CAPACITY = {"kv.paged": 64, "gdn.slots": 8}
 UNITS = ("sched/reqs", "core/state/alloc", "policies/fcfs", "policies/prefill_first", "core/sched")
 READ = ("worker/batch", "state/kv_paged", "core/state/holder", "executors/pytorch", "state/host_cache")
 """The worker units whose keys the scheduler host's units read (``batch.max_rows``,
-``batch.max_context_len``, ``state.kv.page_size``, ``holder.sleep``, ``hicache.*``); not loaded."""
+``batch.max_context_len``, ``state.kv.page_size``, ``holder.sleep``, ``hicache.*``, ``pd.mode``); not loaded."""
 
 
 class Directory:

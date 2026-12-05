@@ -24,6 +24,16 @@ the frontend answers with 503 and ``Retry-After`` (doc/specs/empty-apply.md). Re
 whichever of the scheduler and the frontend saw the change first."""
 
 
+class Disagg(msgspec.Struct, frozen=True):
+    """Prefill/decode disaggregation (doc/specs/2026-11-27-pd-disaggregation.md): the request is one half
+    of a pair the router sent to a prefill engine and a decode engine, as SGLang's ``bootstrap_*`` fields."""
+
+    room: int
+    """The pair's id, the same at both engines."""
+    bootstrap: str
+    """``host:port`` of the prefill engine's bootstrap socket."""
+
+
 class NewRequest(msgspec.Struct, frozen=True):
     request: int
     """Assigned by the frontend; unique while the request lives."""
@@ -32,6 +42,7 @@ class NewRequest(msgspec.Struct, frozen=True):
     sampling: SamplingParams = SamplingParams()
     max_tokens: int = 256
     stop_token_ids: list[int] = []
+    disagg: Disagg | None = None
 
 
 class AbortRequest(msgspec.Struct, frozen=True):

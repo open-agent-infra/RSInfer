@@ -7,7 +7,11 @@ with its registered memory. ``executors.pytorch`` attaches the state stores and 
 goes; the scheduler host's ledger (``core.state.alloc``) sends the commands, on this process's reader
 ``hicache``, and gets the answers on its reader ``hicache.<rank>``.
 
-Off (``hicache.capacity_bytes`` 0) or asleep (``holder.sleep``), it provides a cache that does nothing.
+With ``pd.mode`` it also moves prompts' checkpoints between the workers of a prefill and a decode
+engine (``pd.py``, doc/specs/2026-11-27-pd-disaggregation.md), with or without host memory.
+
+Off (``hicache.capacity_bytes`` 0, no ``pd.mode``) or asleep (``holder.sleep``), it provides a cache
+that does nothing.
 """
 
 from __future__ import annotations
@@ -21,8 +25,10 @@ from core.contracts.cache import COMMANDS, replies
 
 from .cache_service import DisabledHostCache, HostCacheService, Settings
 from .mooncake_store import L3Settings, MooncakeL3Store
+from .pd import PdSettings, PdTransport
 
 STORAGES = ("", "mooncake")
+PD_MODES = ("", "prefill", "decode")
 
 
 class Unit:
@@ -30,31 +36,40 @@ class Unit:
         capacity = config["hicache.capacity_bytes"]
         if capacity < 0:
             raise ValueError(f"hicache.capacity_bytes = {capacity} must be 0 (off) or positive")
-        if not capacity or config["holder.sleep"]:
+        mode = config["pd.mode"]
+        if mode not in PD_MODES:
+            raise ValueError(f"pd.mode = {mode!r}: one of {list(PD_MODES)}")
+        if (not capacity and not mode) or config["holder.sleep"]:
             ctx.provide("state.host_cache@1", DisabledHostCache())
             return
-        storage = config["hicache.storage"]
+        storage = config["hicache.storage"] if capacity else ""
         if storage not in STORAGES:
             raise ValueError(f"hicache.storage = {storage!r}: one of {list(STORAGES)}")
         ratio = config["hicache.direct_slot_ratio"]
-        if not 0 < ratio < 1:
+        if capacity and not 0 < ratio < 1:
             raise ValueError(f"hicache.direct_slot_ratio = {ratio} must be between 0 and 1")
-        l3 = None
-        if storage == "mooncake":
-            if not config["hicache.mooncake_master"]:
-                raise ValueError("hicache.storage = mooncake needs hicache.mooncake_master (host:port)")
-            l3 = MooncakeL3Store(L3Settings(
-                config["hicache.mooncake_master"], config["hicache.mooncake_metadata_server"],
-                config["hicache.mooncake_protocol"], config["hicache.mooncake_device"],
-                config["hicache.mooncake_local_hostname"], config["hicache.mooncake_segment_bytes"],
-                config["hicache.mooncake_buffer_bytes"], config["hicache.mooncake_retry_s"]))
+        if storage == "mooncake" and not config["hicache.mooncake_master"]:
+            raise ValueError("hicache.storage = mooncake needs hicache.mooncake_master (host:port)")
         scheduler = msgspec.convert(config["worker.scheduler"], ProcId)
         streams = ctx.get("proc.streams@1")
         if streams is None:
             raise RuntimeError("the host cache talks to the scheduler host over proc.streams@1, which this process lacks")
         rank = ctx.instance.proc.index
+        pd = None
+        if mode:
+            pd = PdTransport(PdSettings(
+                config["pd.transfer_backend"], config["pd.transfer_bind"], config["pd.transfer_host"],
+                config["pd.transfer_port"], config["pd.transfer_protocol"], config["pd.ib_device"],
+                config["pd.abort_timeout_s"]), rank)
+        l3 = None
+        if storage == "mooncake":
+            l3 = MooncakeL3Store(L3Settings(
+                config["hicache.mooncake_master"], config["hicache.mooncake_metadata_server"],
+                config["hicache.mooncake_protocol"], config["hicache.mooncake_device"],
+                config["hicache.mooncake_local_hostname"], config["hicache.mooncake_segment_bytes"],
+                config["hicache.mooncake_buffer_bytes"], config["hicache.mooncake_retry_s"]))
         service = HostCacheService(Settings(capacity, ratio, config["hicache.namespace"], config["hicache.io_threads"]),
                                    ctx.use("state.weights@1"), streams.reader(COMMANDS, scheduler.host),
-                                   streams.writer(scheduler, replies(rank)), l3=l3)
+                                   streams.writer(scheduler, replies(rank)), l3=l3, pd=pd)
         ctx.effect(lambda: service.close, label="host cache")
         ctx.provide("state.host_cache@1", service)

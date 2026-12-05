@@ -39,7 +39,7 @@ from typing import Any
 from core.contracts.cache import block_chain_hashes, checkpoint_key
 from core.contracts.ledger import Admitted, Reserved
 
-from .cache_client import CacheClient
+from .cache_client import CacheClient, Call
 from .radix import KV, Lease, Node, RadixLedger
 
 STATS_EVERY_S = 60.0
@@ -172,15 +172,21 @@ class HierarchicalLedger:
     def check(self) -> list[str]:
         return self.radix.check()
 
+    def pair(self, request: int, room: int, bootstrap: str, prompt: Sequence[int]) -> str:
+        return self.radix.pair(request, room, bootstrap, prompt)
+
     # ---------------------------------------------------------------- the tiers below
 
     @property
     def pending(self) -> bool:
         return bool(self.backups or self.restores or self.probes)
 
-    def poll(self) -> bool:
+    def poll(self, done: Sequence[Call] | None = None) -> bool:
+        """``done``: the calls the client finished, when another ledger sharing it polled it
+        (``DisaggLedger``)."""
         version = self.client.version
-        done = self.client.poll()
+        if done is None:
+            done = self.client.poll()
         self._report()
         for call in done:
             if call.request_id in self.backups:

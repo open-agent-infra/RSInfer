@@ -1,5 +1,6 @@
 """The engine as an operator starts it, ``deploy/rsinfer.py serve``, for the end-to-end tests
-(``test_m2a.py`` on the CPU, ``tests/gpu/test_qwen38_serve.py`` on a GPU)."""
+(``test_m2a.py`` on the CPU, ``tests/gpu/test_qwen38_serve.py`` on a GPU); and the prefill/decode
+router, ``deploy/pd_router.py`` (``test_pd.py``)."""
 
 from __future__ import annotations
 
@@ -68,6 +69,34 @@ def served(run: Path, *args: str, ready_s: float = 90) -> Generator[str]:
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
+
+
+@contextmanager
+def routed(prefill: str, decode: str, bootstrap: str, log: Path) -> Generator[str]:
+    """``deploy/pd_router.py`` in front of a prefill and a decode engine until it answers ``/health``;
+    its URL. SIGTERM at the end."""
+    port = free_port()
+    out = open(log, "wb")  # noqa: SIM115 - the child writes to it
+    proc = subprocess.Popen([sys.executable, str(REPO / "deploy" / "pd_router.py"), "--prefill", prefill, "--decode",
+                             decode, "--bootstrap", bootstrap, "--port", str(port)], env=ENV, stdout=out, stderr=out,
+                            start_new_session=True)
+    url = f"http://127.0.0.1:{port}"
+    try:
+        deadline = time.monotonic() + 60
+        while True:
+            assert proc.poll() is None, log.read_text()
+            try:
+                with urllib.request.urlopen(url + "/health", timeout=5) as r:
+                    if r.status == 200:
+                        break
+            except OSError:
+                pass
+            assert time.monotonic() < deadline, "the router did not come up"
+            time.sleep(0.2)
+        yield url
+    finally:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(30)
 
 
 def post(url: str, body: dict[str, Any], timeout: float = 600) -> dict[str, Any]:

@@ -61,7 +61,8 @@ def checkpoint_key(block_hash: bytes) -> str:
     return block_hash.hex()
 
 
-type Operation = Literal["backup", "restore", "contains", "probe_remote", "fetch_restore", "remove", "clear", "status"]
+type Operation = Literal["backup", "restore", "contains", "probe_remote", "fetch_restore", "remove", "clear", "status",
+                         "pd_endpoint", "pd_expect", "pd_send", "pd_cancel"]
 
 
 class Command(msgspec.Struct, frozen=True):
@@ -77,7 +78,18 @@ class Command(msgspec.Struct, frozen=True):
     - ``fetch_restore``: as ``restore``, from the shared store when the host cache does not have it.
     - ``contains`` / ``probe_remote``: which of ``keys`` the host cache / the shared store has.
     - ``remove``: drop ``keys`` from the host cache; ``clear``: drop everything; ``status``: nothing,
-      the answer lists what the host cache holds."""
+      the answer lists what the host cache holds.
+
+    Prefill/decode disaggregation (doc/specs/2026-11-27-pd-disaggregation.md), worker to worker across
+    the two engines:
+
+    - ``pd_endpoint``: where the worker takes a checkpoint from another engine (``Reply.endpoint``).
+    - ``pd_expect``: the checkpoint of pair ``room`` arrives for the free device ``items`` (the pages from
+      ``kv_offset`` on and the slot), from a worker told ``endpoint``; answered once it is there, or not
+      (``pd_cancel``).
+    - ``pd_send``: hand the device ``items`` (pages from ``kv_offset`` on, the slot) of pair ``room`` to
+      the worker of the same rank in ``endpoint``, which places them in its ``dst_items`` (it reads them,
+      or is sent a copy); answered once that worker no longer needs them and the device items may change."""
 
     identity: str
     """The worker's content version the sender believes in (``Reply.identity``); a backup or restore
@@ -94,6 +106,11 @@ class Command(msgspec.Struct, frozen=True):
     """Every page of checkpoint ``key``, the last one's hash being ``key``."""
     kv_offset: int = 0
     """Pages of the checkpoint the device already holds: the page items start there."""
+    room: int = 0
+    endpoint: str = ""
+    """``pd_expect`` / ``pd_send``: the receiving engine's workers' ``Reply.endpoint``, a JSON list by rank."""
+    dst_items: dict[str, list[int]] = {}
+    """``pd_send``: the receiving worker's device items, per state kind."""
 
 
 class Change(msgspec.Struct, frozen=True, array_like=True):
@@ -120,6 +137,8 @@ class Reply(msgspec.Struct, frozen=True):
     error: str = ""
     available: list[bool] = []
     """``contains`` / ``probe_remote``: one per key of the command."""
+    endpoint: str = ""
+    """``pd_endpoint``: opaque to the scheduler, handed to the other engine's worker as is."""
 
 
 class HostCache(Protocol):

@@ -41,6 +41,7 @@ from .direct_pool import DirectPool
 from .host_cache import HostIndex, Reservation
 from .layout import Layout, layouts, rows
 from .mooncake_store import META_VERSION, CheckpointMeta, MooncakeL3Store, Prefix
+from .pd import PdTransport
 
 ANSWERED = 4096
 """Answers kept for commands sent again."""
@@ -102,8 +103,10 @@ def _note(text: str) -> None:
 
 class HostCacheService:
     def __init__(self, settings: Settings, weights: Any, commands: Reader, replies: Writer, *,
-                 l3: MooncakeL3Store | None = None) -> None:
+                 l3: MooncakeL3Store | None = None, pd: PdTransport | None = None) -> None:
         self.settings, self.weights, self.commands, self.replies, self.l3 = settings, weights, commands, replies, l3
+        self.pd = pd
+        """Prefill/decode transfers with the other engine's worker (``pd.py``); ``None``: not a PD engine."""
         self.epoch = uuid.uuid4().hex[:12]
         self.weights_version = ""
         self.attached: Attached | None = None
@@ -141,18 +144,22 @@ class HostCacheService:
         page_views = [rows(stores[pages.kind], s.layer, s.name) for s in pages.segments]
         slot_views = [rows(stores[slots.kind], s.layer, s.name) for s in slots.segments]
         device = page_views[0].device
-        if self.page_pool is None or self.state_pool is None or self.page_pool.layout != pages \
-                or self.state_pool.layout != slots:
+        if self.settings.capacity_bytes and (self.page_pool is None or self.state_pool is None
+                                             or self.page_pool.layout != pages or self.state_pool.layout != slots):
             self.attached = None
             self._settle_io()  # nothing may read or write the old slots once they go
             self._new_pools(pages, slots, pin=device.type == "cuda")
         mine = self.attached = Attached(stores, pages, slots, page_views, slot_views, Copies(device), synchronize)
+        if self.pd is not None:
+            self.pd.attach(mine)
 
         def detach() -> None:
             if self.attached is not mine:
                 return  # another executor attached since: its stores stay
             self.quiesce()
             self._finish_copies()
+            if self.pd is not None:
+                self.pd.detach()
             self.attached = None
         return detach
 
@@ -194,6 +201,9 @@ class HostCacheService:
                 break
             self._take(raw)
         self._advance()
+        if self.pd is not None:
+            for a in self.pd.poll(self.attached, self.weights_version):
+                self._answer(a.command, a.ok, error=a.error)
         self._flush()
         self._report()
 
@@ -221,6 +231,8 @@ class HostCacheService:
         self.io.shutdown(wait=True)
         self.publisher.shutdown(wait=True)
         self._settle_io()
+        if self.pd is not None:
+            self.pd.close()
         self._free_pools()
 
     def _settle_io(self) -> None:
@@ -288,11 +300,13 @@ class HostCacheService:
             _note(f"{command.operation} {command.key[:16]} failed: {type(e).__name__}: {e}")
             self._answer(command, False, error=f"{type(e).__name__}: {e}")
 
-    def _answer(self, command: Command, ok: bool, *, error: str = "", available: Sequence[bool] = ()) -> None:
+    def _answer(self, command: Command, ok: bool, *, error: str = "", available: Sequence[bool] = (),
+                endpoint: str = "") -> None:
         changes, snapshot = self.index.changes(command.after_sequence) if self.index is not None else ([], True)
         first = self.index.first_sequence if self.index is not None else 1
         nxt = self.index.next_sequence if self.index is not None else 1
-        reply = Reply(self.identity, ok, command.request_id, changes, snapshot, first, nxt, error, list(available))
+        reply = Reply(self.identity, ok, command.request_id, changes, snapshot, first, nxt, error, list(available),
+                      endpoint)
         data = msgspec.msgpack.encode(reply)
         self.active.discard(command.request_id)
         self.answered[command.request_id] = data
@@ -314,9 +328,38 @@ class HostCacheService:
     def _ready(self, command: Command) -> Attached | None:
         """The stores to copy with, or the command answered as not done."""
         if self.attached is None or self.index is None:
-            self._answer(command, False, error="no stores attached")
+            self._answer(command, False, error="no stores attached" if self.index is not None or
+                         self.settings.capacity_bytes else "no host cache (hicache.capacity_bytes is 0)")
             return None
         return self.attached
+
+    def _pd(self, command: Command) -> tuple[PdTransport, Attached] | None:
+        if self.pd is None or self.attached is None:
+            self._answer(command, False, error="not a prefill or decode engine (pd.mode)" if self.pd is None
+                         else "no stores attached")
+            return None
+        return self.pd, self.attached
+
+    def _on_pd_endpoint(self, command: Command) -> None:
+        if (got := self._pd(command)) is not None:
+            self._answer(command, True, endpoint=got[0].endpoint(got[1], self.weights_version))
+
+    def _on_pd_expect(self, command: Command) -> None:
+        if (got := self._pd(command)) is not None:
+            for a in got[0].expect(command, got[1], self.weights_version):
+                self._answer(a.command, a.ok, error=a.error)
+
+    def _on_pd_send(self, command: Command) -> None:
+        got = self._pd(command)
+        if got is not None and (a := got[0].send(command, got[1], self.weights_version)) is not None:
+            self._answer(a.command, a.ok, error=a.error)
+
+    def _on_pd_cancel(self, command: Command) -> None:
+        if self.pd is None:
+            self._answer(command, True)
+            return
+        for a in self.pd.cancel(command):
+            self._answer(a.command, a.ok, error=a.error)
 
     def _on_status(self, command: Command) -> None:
         self._answer(command, True)
