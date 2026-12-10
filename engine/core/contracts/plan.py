@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -88,21 +88,68 @@ class PlanService(Protocol):
         ...
 
     def verify(self, batch: PersistentBatch, view: BatchPlan, input_ids: Tensor,
-               positions: Tensor) -> tuple[Tensor, Tensor]:
-        """The target model over each row's D tokens: logits and hidden states ``[rows * D, ...]``.
-        Recurrent state backends implementing ``CommitBackend`` keep intermediate states per step
-        until ``commit`` writes the accepted step's state."""
+               positions: Tensor, *, sync_bucket: int = 0, greedy: bool = False) -> tuple[Tensor, Tensor]:
+        """The target model over each row's D tokens: logits (or greedy token predictions when
+        ``greedy=True`` and the captured graph implements ``GreedyVerifyModel``) and hidden states
+        ``[rows * D, ...]``. Recurrent state backends implementing ``CommitBackend`` keep
+        intermediate states per step until ``commit`` writes the accepted step's state.
+
+        ``sync_bucket`` controls graph bucket selection across tensor-parallel ranks: ``0`` picks
+        the smallest local bucket >= ``len(view.rows)``, ``> 0`` enforces a minimum bucket floor
+        synchronized across ranks, and ``< 0`` forces eager execution (bypassing ``required``)."""
         ...
 
     def draft(self, batch: PersistentBatch, view: BatchPlan, input_ids: Tensor, positions: Tensor, hidden: Tensor,
-              last_index: Tensor) -> tuple[Tensor, Tensor]:
-        """The draft model (``DraftModel.draft_forward``) after its draft backends prepared ``view``."""
+              last_index: Tensor, *, sync_bucket: int = 0) -> tuple[Tensor, Tensor]:
+        """The draft model (``DraftModel.draft_forward``) after its draft backends prepared ``view``.
+        ``sync_bucket`` follows the same ``0`` / ``> 0`` / ``< 0`` semantics as ``verify``."""
         ...
 
-    def commit(self, steps: Tensor, track_steps: Tensor) -> None:
+    def commit(self, steps: Tensor, track_steps: Tensor, *, after_event: Any = None) -> None:
         """After the last ``verify``: commit each lane's recurrent state after ``steps[i]`` into its
-        running slot, and after ``track_steps[i]`` (``>= 0``) into its tracking slot."""
+        running slot, and after ``track_steps[i]`` (``>= 0``) into its tracking slot. When
+        ``after_event`` is given, an asynchronous commit waits on it before reading ``steps`` and
+        ``track_steps``, and **must** order subsequent work on the caller's current CUDA stream
+        after commit completion (e.g. ``current_stream.wait_event(done_event)``) before returning."""
         ...
+
+
+@runtime_checkable
+class DevSpecPlanService(Protocol):
+    """Optional device-resident speculative graph replay methods on ``plan@1`` (2-step async overlap).
+
+    All methods taking ``sync_bucket`` share the ``PlanService.verify`` semantics: ``0`` picks the
+    smallest local bucket >= ``n``, ``> 0`` enforces a cross-rank minimum bucket floor, and ``< 0``
+    declines graph replay (returning ``False`` / ``None``)."""
+
+    @property
+    def supports_greedy_verify(self) -> bool:
+        """Whether at least one captured verify graph runs ``GreedyVerifyModel`` in-graph."""
+        ...
+
+    @property
+    def replayed_greedy(self) -> bool:
+        """Whether the most recent ``verify`` / ``verify_dev`` replay returned greedy token IDs."""
+        ...
+
+    @property
+    def has_replayed_extend(self) -> bool:
+        """Whether the most recent verify replay has an attached captured draft-extend graph."""
+        ...
+
+    def supports_dev_spec(self, n: int, steps: int, *, sync_bucket: int = 0) -> bool: ...
+
+    def draft_chain_dev(self, batch: PersistentBatch, n: int, idx_dev: Tensor,
+                        start_dev: Tensor, *, sync_bucket: int = 0) -> Tensor | None: ...
+
+    def draft_decode_dev(self, batch: PersistentBatch, n: int, idx_dev: Tensor, input_ids: Tensor,
+                         positions: Tensor, hidden: Tensor, *, sync_bucket: int = 0) -> tuple[Tensor, Tensor] | None: ...
+
+    def verify_dev(self, batch: PersistentBatch, rids: Sequence[int], idx_dev: Tensor, start_dev: Tensor,
+                   start_lb: Sequence[int], input_ids: Tensor, positions: Tensor,
+                   *, sync_bucket: int = 0, greedy: bool = False) -> tuple[Tensor, Tensor] | None: ...
+
+    def draft_extend_fast(self, n: int, input_ids: Tensor, last_index: Tensor) -> tuple[Tensor, Tensor] | None: ...
 
 
 class Backend(Protocol):
@@ -151,8 +198,133 @@ class CommitBackend(Protocol):
 
     def commit(self, steps: Tensor, track_steps: Tensor) -> None:
         """Commit each lane's state after step ``steps[i]`` into its slot and where
-        ``track_steps[i] >= 0`` after that step into its ``StateTrack`` slot."""
+        ``track_steps[i] >= 0`` after that step into its ``StateTrack`` slot. Implementations may
+        also accept an optional keyword ``after_event: Any = None`` for async commit overlap; any
+        implementation dispatching onto a side CUDA stream waiting on ``after_event`` **must** join
+        back onto the caller's current CUDA stream (``current_stream.wait_event(done_event)``)
+        before returning so subsequent step/copy/cache work is ordered after commit completion."""
         ...
+
+
+@runtime_checkable
+class DevSpecBackend(Protocol):
+    """Optional backend capability for device-resident speculative graph preparation (async overlap)."""
+
+    def can_prepare_spec_dev(self, v_bucket: int, steps: int, d_bucket: int) -> bool: ...
+
+    def prepare_verify_graph_dev(
+        self,
+        batch: PersistentBatch,
+        size: int,
+        steps: int,
+        rids: Sequence[int],
+        idx_dev: Tensor,
+        start_dev: Tensor,
+        start_lb: Sequence[int],
+    ) -> bool: ...
+
+
+@runtime_checkable
+class DevDraftBackend(Protocol):
+    """Optional draft-backend capability for device-resident per-step draft graph preparation."""
+
+    def prepare_draft_graph_dev(
+        self,
+        batch: PersistentBatch,
+        size: int,
+        idx_dev: Tensor,
+        positions: Tensor,
+    ) -> bool: ...
+
+
+class DraftGraphLayout(Protocol):
+    """Fixed device buffers a ``DraftChainGraphPlan`` updates in-graph across chain draft steps."""
+
+    @property
+    def row_indices(self) -> Tensor: ...
+
+    @property
+    def out_loc(self) -> Tensor: ...
+
+    @property
+    def token_seq_lens(self) -> Tensor: ...
+
+
+@runtime_checkable
+class DraftChainBackend(Protocol):
+    """Optional draft-backend capability for fusing ``D - 2`` chain draft forwards into one graph."""
+
+    def supports_draft_chain_dev(self, device: Any) -> bool: ...
+
+    def draft_graph_layout(self, size: int) -> DraftGraphLayout | None: ...
+
+    def prepare_draft_chain_dev(self, batch: PersistentBatch, size: int, idx_dev: Tensor) -> bool: ...
+
+
+@runtime_checkable
+class GreedyVerifyModel(Protocol):
+    """Optional model capability for in-graph greedy argmax during speculative verify.
+
+    Large-vocabulary or tensor-parallel models can implement this protocol so ``VerifyGraphPlan``
+    computes greedy predictions inside the captured CUDA graph (avoiding full-vocabulary logits
+    materialization or AllGather), calling ``logits_from_hidden`` only for non-greedy steps.
+    """
+
+    def forward_verify_greedy_and_hidden(
+        self, input_ids: Tensor, positions: Tensor, last_index: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Run the target model over verify tokens and return ``(pred_tokens, final_hidden,
+        target_hidden)``:
+        - ``pred_tokens`` ``[T]`` (int64): in-graph greedy argmax token IDs;
+        - ``final_hidden`` ``[T, H]``: pre-LM-head hidden states passed to ``logits_from_hidden``
+          when a verify step runs non-greedy sampling;
+        - ``target_hidden`` ``[T, ...]``: draft-conditioning hidden states returned to the drafter."""
+        ...
+
+    def logits_from_hidden(self, hidden: Tensor) -> Tensor:
+        """Project ``final_hidden`` slices to full-vocabulary logits ``[T, V]`` for non-greedy steps."""
+        ...
+
+
+@runtime_checkable
+class BlockDrafter(Protocol):
+    """Optional parallel/block draft model hook exposed on ``model.block_drafter``.
+
+    Unlike autoregressive chain drafters (which run ``D - 2`` sequential decode forwards and a
+    post-verify draft extend), a block drafter emits all ``D - 1`` draft tokens per row in one
+    call while reusing the executor's generic verification, sampling, 2-step async overlap, and
+    post-accept pipeline.
+    """
+
+    def validate_spec_config(self, config: Any) -> int:
+        """Validate ``spec.*`` config and return ``draft_tokens`` (> 0 when active, else 0)."""
+        ...
+
+    def supports_async_draft(self, batch_size: int) -> bool:
+        """Whether ``step_draft`` can run asynchronously without host synchronization for ``batch_size`` rows."""
+        ...
+
+    def prefill_draft(
+        self,
+        rows: Sequence[int],
+        starts: Sequence[int],
+        counts: Sequence[int],
+        sampled: Tensor,
+        target_hidden: Tensor,
+        *,
+        sample_at: Sequence[int] | None = None,
+    ) -> Tensor: ...
+
+    def step_draft(
+        self,
+        idx: Tensor,
+        starts: Tensor,
+        accepts: Tensor,
+        last_tokens: Tensor,
+        target_hidden: Tensor,
+    ) -> Tensor: ...
+
+    def reset_rows(self, rows: set[int] | None = None) -> None: ...
 
 
 @runtime_checkable
@@ -329,4 +501,38 @@ class PersistentBatch(Protocol):
 
     def speculated(self, rows: Sequence[int], committed: Sequence[int]) -> None:
         """A speculative step left ``rows`` at ``committed`` with drafts for their next verify."""
+        ...
+
+
+@runtime_checkable
+class AsyncSpecBatch(Protocol):
+    """Optional typed seam on ``worker.batch@1`` for device-resident speculative overlap."""
+
+    @property
+    def max_rows(self) -> int: ...
+
+    def has_row(self, row: int) -> bool:
+        """Whether ``row`` is currently present in the persistent batch."""
+        ...
+
+    def mark_previous(self, rows: Sequence[int]) -> None:
+        """Mark ``rows`` as having a device-updated ``last_token`` ready for ``from_previous``."""
+        ...
+
+    def record_dev(self, rows: Sequence[int], index_plus1: Tensor, tokens: Tensor) -> None:
+        """Write ``tokens`` into ``last_token[index_plus1]`` and mark ``rows`` as having previous."""
+        ...
+
+    def can_advance_spec(
+        self,
+        delta: RowDelta,
+        plan: BatchPlan,
+        state: StateOps | None,
+        draft_tokens: int,
+        pending_ub: Mapping[int, int],
+        pending_drafts: AbstractSet[int],
+        dev_seeded: AbstractSet[int],
+    ) -> bool:
+        """Whether every row in ``plan`` fits within context and mounted-page bounds without
+        settling in-flight speculative steps first."""
         ...

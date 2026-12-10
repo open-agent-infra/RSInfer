@@ -10,10 +10,24 @@ from typing import Any, cast
 import torch
 
 from core.contracts.columns import Column
-from core.contracts.plan import Backend, FetchBackend, PersistentBatch, PlanKey
+from core.contracts.plan import (
+    Backend,
+    DevDraftBackend,
+    DevSpecBackend,
+    DraftChainBackend,
+    DraftGraphLayout,
+    FetchBackend,
+    GreedyVerifyModel,
+    PersistentBatch,
+    PlanKey,
+)
 from core.contracts.records import BatchPlan
 from core.contracts.tensor import Tensor
 from unit.runtime.proxy import ServiceProxy, provision_of
+
+
+def _unwrap(obj: Any) -> Any:
+    return provision_of(obj).target() if isinstance(obj, ServiceProxy) else obj
 
 DEFAULT_MAX_BUCKET = 64
 """Without ``plan.graph_buckets``, the largest bucket; larger steps run eagerly. On a SM100 with
@@ -190,8 +204,9 @@ def verify_padding_row(steps: int) -> BatchPlan:
 
 class VerifyGraphPlan:
     """A verify step for one bucket of rows (doc/specs/mtp.md): SGLang's decode graph runner in
-    ``TARGET_VERIFY``, ``num_tokens_per_bs`` the step's D tokens a row; the target's logits and hidden
-    states of every token. The rows are padded with the padding row, D tokens each."""
+    ``TARGET_VERIFY``, ``num_tokens_per_bs`` the step's D tokens a row; the target's logits (or
+    greedy token predictions when the model implements ``GreedyVerifyModel``) and hidden states of
+    every token. The rows are padded with the padding row, D tokens each."""
 
     def __init__(self, size: int, steps: int, device: torch.device, backends: Sequence[Backend]) -> None:
         self.size, self.steps, self.backends = size, steps, list(backends)
@@ -199,9 +214,12 @@ class VerifyGraphPlan:
         self.positions = torch.zeros_like(self.inputs)
         self.every = torch.arange(size * steps, device=device)
         self.output: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.final_hidden: torch.Tensor | None = None
+        self.greedy_in_graph: bool = False
         self.graph: Any = None
         self.extend: DraftExtendGraphPlan | None = None
         """The draft model's extend after this bucket's verify step, recorded after it."""
+        self._dirty_tokens = size * steps
 
     def run(self, batch: PersistentBatch, view: BatchPlan, input_ids: Tensor, positions: Tensor
             ) -> tuple[Tensor, Tensor]:
@@ -211,22 +229,67 @@ class VerifyGraphPlan:
         for backend in self.backends:
             backend.prepare(batch, view, PlanKey("decode", self.size))
         tokens = n * self.steps
-        self.inputs[:tokens].copy_(input_ids)
-        self.positions[:tokens].copy_(positions)
-        if tokens < len(self.inputs):
-            self.inputs[tokens:].zero_()
-            self.positions[tokens:].zero_()
+        if input_ids.data_ptr() != self.inputs.data_ptr() or not input_ids.is_contiguous():
+            self.inputs[:tokens].copy_(input_ids)
+        if positions.data_ptr() != self.positions.data_ptr() or not positions.is_contiguous():
+            self.positions[:tokens].copy_(positions)
+        if tokens < self._dirty_tokens:
+            self.inputs[tokens:self._dirty_tokens].zero_()
+            self.positions[tokens:self._dirty_tokens].zero_()
+        self._dirty_tokens = tokens
         self.graph.replay()
         assert self.output is not None
         logits, hidden = self.output
         return logits[:tokens], hidden[:tokens]
+
+    def run_dev(self, batch: PersistentBatch, rids: Sequence[int], idx_dev: Tensor, start_dev: Tensor,
+                start_lb: Sequence[int], input_ids: Tensor, positions: Tensor) -> tuple[Tensor, Tensor] | None:
+        n = len(rids)
+        if not 0 < n <= self.size:
+            raise ValueError(f"a verify graph runs {self.steps} tokens a row, at most its bucket of {self.size} rows")
+        for backend in self.backends:
+            if not isinstance(_unwrap(backend), DevSpecBackend):
+                return None
+            if not cast(DevSpecBackend, backend).prepare_verify_graph_dev(
+                batch, self.size, self.steps, rids, idx_dev, start_dev, start_lb
+            ):
+                return None
+        tokens = n * self.steps
+        if input_ids.data_ptr() != self.inputs.data_ptr() or not input_ids.is_contiguous():
+            self.inputs[:tokens].copy_(input_ids)
+        if positions.data_ptr() != self.positions.data_ptr() or not positions.is_contiguous():
+            self.positions[:tokens].copy_(positions)
+        if tokens < self._dirty_tokens:
+            self.inputs[tokens:self._dirty_tokens].zero_()
+            self.positions[tokens:self._dirty_tokens].zero_()
+        self._dirty_tokens = tokens
+        self.graph.replay()
+        assert self.output is not None
+        logits, hidden = self.output
+        return logits[:tokens], hidden[:tokens]
+
+    def run_padding(self, batch: PersistentBatch) -> None:
+        """Replay this verify bucket on the padding row alone (for idle ranks matching a uniform bucket)."""
+        for backend in self.backends:
+            backend.prepare(batch, verify_padding_row(self.steps), PlanKey("decode", self.size))
+        if self._dirty_tokens > 0:
+            self.inputs[:self._dirty_tokens].zero_()
+            self.positions[:self._dirty_tokens].zero_()
+            self._dirty_tokens = 0
+        self.graph.replay()
 
     def close(self) -> None:
         if self.extend is not None:
             self.extend.close()
         if self.graph is not None:
             self.graph.close()
-        self.graph, self.output, self.extend = None, None, None
+        self.graph, self.output, self.final_hidden, self.extend = None, None, None, None
+        self.greedy_in_graph = False
+        self._dirty_tokens = self.size * self.steps
+
+    @staticmethod
+    def _greedy_model(model: Any) -> GreedyVerifyModel | None:
+        return cast(GreedyVerifyModel, model) if isinstance(_unwrap(model), GreedyVerifyModel) else None
 
     def padded(self, batch: PersistentBatch, model: Any, stores: Sequence[Any]) -> tuple[torch.Tensor, torch.Tensor]:
         for store in stores:
@@ -235,7 +298,13 @@ class VerifyGraphPlan:
             backend.prepare(batch, verify_padding_row(self.steps), PlanKey("decode", self.size))
         # Not inference mode: FlashInfer's prefill wrapper allocates buffers at its first forward that
         # each later plan, outside inference mode, writes into.
+        greedy_model = self._greedy_model(model)
         with torch.no_grad():
+            if greedy_model is not None:
+                pred_tokens, _final_h, target_ctx = greedy_model.forward_verify_greedy_and_hidden(
+                    self.inputs, self.positions, self.every
+                )
+                return pred_tokens, target_ctx
             return model.forward_hidden(self.inputs, self.positions, self.every)
 
     def capture(self, batch: PersistentBatch, model: Any, stores: Sequence[Any], recorder: Any) -> None:
@@ -244,12 +313,22 @@ class VerifyGraphPlan:
         the padding slot everywhere), which of them lands there is up to the device, eagerly as in the
         replay. A real row's tokens have slots of their own (tests/gpu: a replayed verify step is the
         eager one)."""
+        greedy_model = self._greedy_model(model)
+        self.greedy_in_graph = greedy_model is not None
         with recorder.warmup():
             self.padded(batch, model, stores)
             for store in stores:
                 store.clear(store.scratch())
         with torch.inference_mode(), recorder.capture() as graph:
-            self.output = model.forward_hidden(self.inputs, self.positions, self.every)
+            if greedy_model is not None:
+                pred_tokens, final_h, target_ctx = greedy_model.forward_verify_greedy_and_hidden(
+                    self.inputs, self.positions, self.every
+                )
+                self.output = (pred_tokens, target_ctx)
+                self.final_hidden = final_h
+            else:
+                self.output = model.forward_hidden(self.inputs, self.positions, self.every)
+                self.final_hidden = None
         self.graph = graph
         with recorder.warmup():
             graph.replay()
@@ -264,8 +343,16 @@ def eager_verify_padding_step(batch: PersistentBatch, model: Any, backends: Sequ
     for backend in backends:
         backend.prepare(batch, verify_padding_row(steps), PlanKey("decode", 0))
     tokens = torch.zeros(steps, dtype=torch.int64, device=device)
+    pos = torch.arange(steps, device=device)
     with torch.no_grad():  # as VerifyGraphPlan.padded: the operators made here are planned later
-        model.forward_hidden(tokens, torch.arange(steps, device=device), torch.arange(steps, device=device))
+        model.forward_hidden(tokens, pos, pos)
+        greedy_model = VerifyGraphPlan._greedy_model(model)
+        if greedy_model is not None:
+            for store in stores:
+                store.clear(store.scratch())
+            for backend in backends:
+                backend.prepare(batch, verify_padding_row(steps), PlanKey("decode", 0))
+            greedy_model.forward_verify_greedy_and_hidden(tokens, pos, pos)
     for store in stores:
         store.clear(store.scratch())
 
@@ -285,6 +372,7 @@ class DraftGraphPlan:
         self.last_index = torch.arange(size, device=device)
         self.output: tuple[torch.Tensor, torch.Tensor] | None = None
         self.graph: Any = None
+        self._dirty_from = size
 
     def run(self, batch: PersistentBatch, view: BatchPlan, input_ids: Tensor, positions: Tensor,
             hidden: Tensor) -> tuple[Tensor, Tensor]:
@@ -294,22 +382,63 @@ class DraftGraphPlan:
             raise ValueError(f"a draft graph runs one token per row, at most its bucket of {self.size} rows")
         for backend in self.backends:
             backend.prepare(batch, view, PlanKey("decode", self.size))
-        self.inputs[:n].copy_(input_ids)
-        self.positions[:n].copy_(positions)
-        self.hidden[:n].copy_(hidden)
-        if n < self.size:
-            self.inputs[n:].zero_()
-            self.positions[n:].zero_()
-            self.hidden[n:].zero_()
+        if input_ids.data_ptr() != self.inputs.data_ptr() or not input_ids.is_contiguous():
+            self.inputs[:n].copy_(input_ids)
+        if positions.data_ptr() != self.positions.data_ptr() or not positions.is_contiguous():
+            self.positions[:n].copy_(positions)
+        if hidden.data_ptr() != self.hidden.data_ptr() or not hidden.is_contiguous():
+            self.hidden[:n].copy_(hidden)
+        if n < self._dirty_from:
+            self.inputs[n:self._dirty_from].zero_()
+            self.positions[n:self._dirty_from].zero_()
+            self.hidden[n:self._dirty_from].zero_()
+        self._dirty_from = n
         self.graph.replay()
         assert self.output is not None
         logits, out = self.output
         return logits[:n], out[:n]
 
+    def run_dev(self, batch: PersistentBatch, n: int, idx_dev: Tensor, input_ids: Tensor,
+                positions: Tensor, hidden: Tensor) -> tuple[Tensor, Tensor] | None:
+        if not 0 < n <= self.size:
+            raise ValueError(f"a draft graph runs one token per row, at most its bucket of {self.size} rows")
+        for backend in self.backends:
+            if not isinstance(_unwrap(backend), DevDraftBackend):
+                return None
+            if not cast(DevDraftBackend, backend).prepare_draft_graph_dev(batch, self.size, idx_dev, positions):
+                return None
+        if input_ids.data_ptr() != self.inputs.data_ptr() or not input_ids.is_contiguous():
+            self.inputs[:n].copy_(input_ids)
+        if positions.data_ptr() != self.positions.data_ptr() or not positions.is_contiguous():
+            self.positions[:n].copy_(positions)
+        if hidden.data_ptr() != self.hidden.data_ptr() or not hidden.is_contiguous():
+            self.hidden[:n].copy_(hidden)
+        if n < self._dirty_from:
+            self.inputs[n:self._dirty_from].zero_()
+            self.positions[n:self._dirty_from].zero_()
+            self.hidden[n:self._dirty_from].zero_()
+        self._dirty_from = n
+        self.graph.replay()
+        assert self.output is not None
+        logits, out = self.output
+        return logits[:n], out[:n]
+
+    def run_padding(self, batch: PersistentBatch) -> None:
+        """Replay this draft bucket on the padding row alone (for idle ranks matching a uniform bucket)."""
+        for backend in self.backends:
+            backend.prepare(batch, padding_row(), PlanKey("decode", self.size))
+        if self._dirty_from > 0:
+            self.inputs[:self._dirty_from].zero_()
+            self.positions[:self._dirty_from].zero_()
+            self.hidden[:self._dirty_from].zero_()
+            self._dirty_from = 0
+        self.graph.replay()
+
     def close(self) -> None:
         if self.graph is not None:
             self.graph.close()
         self.graph, self.output = None, None
+        self._dirty_from = self.size
 
     def padded(self, batch: PersistentBatch, model: Any, stores: Sequence[Any]) -> tuple[torch.Tensor, torch.Tensor]:
         for store in stores:
@@ -337,6 +466,130 @@ class DraftGraphPlan:
                 f"a draft graph replays other logits than the eager forward it recorded: {m}"))
 
 
+class DraftChainGraphPlan:
+    """All ``D - 2`` chain draft decode forwards fused into one CUDA graph per bucket.
+
+    Updates each draft backend's fixed decode-graph layout buffers in-graph from ``req_to_token``
+    and runs deterministic greedy argmax in-graph for each draft step so a speculative decode step
+    performs one graph replay instead of ``D - 2`` per-step launches and host/copy boundaries."""
+
+    def __init__(self, size: int, steps: int, device: torch.device, backends: Sequence[Backend]) -> None:
+        if steps <= 2:
+            raise ValueError(f"a draft chain graph requires draft_tokens > 2, got {steps}")
+        if not backends:
+            raise ValueError("a draft chain graph requires at least one draft backend")
+        self.size, self.steps, self.backends = size, steps, list(backends)
+        self.starts = torch.zeros(size, dtype=torch.int64, device=device)
+        self._zero_pos = torch.zeros(size, dtype=torch.int64, device=device)
+        self.last_index = torch.arange(size, dtype=torch.int64, device=device)
+        self.out_drafts = torch.zeros((size, steps - 1), dtype=torch.int64, device=device)
+        self._step0_logits: torch.Tensor | None = None
+        self.graph: Any = None
+        self._dirty_from = size
+
+    def _forward_chain(self, batch: PersistentBatch, model: Any) -> torch.Tensor:
+        tables = batch.binding.buffers()
+        req_to_token = tables["req_to_token"]
+        r2t_contig = req_to_token.is_contiguous()
+        r2t_flat = req_to_token.reshape(-1) if r2t_contig else req_to_token
+        r2t_stride = int(req_to_token.shape[1])
+        spec_drafts = tables["spec.drafts"]
+        spec_hidden = tables["spec.hidden"]
+        layouts: list[DraftGraphLayout] = []
+        for backend in self.backends:
+            if not isinstance(_unwrap(backend), DraftChainBackend):
+                raise RuntimeError("DraftChainGraphPlan requires DraftChainBackend draft backends")
+            layout = cast(DraftChainBackend, backend).draft_graph_layout(self.size)
+            if layout is None:
+                raise RuntimeError(f"draft backend has no graph layout for bucket {self.size}")
+            layouts.append(layout)
+        row_idx = layouts[0].row_indices
+        token = spec_drafts.index_select(0, row_idx)[:, 0].contiguous()
+        hidden = spec_hidden.index_select(0, row_idx)
+        self.out_drafts[:, 0].copy_(token)
+        active = row_idx.ne(0) if self.steps > 3 else None
+        step0_logits: torch.Tensor | None = None
+        for i in range(self.steps - 2):
+            pos_i = self.starts if i == 0 else torch.where(active, self.starts + i, self._zero_pos)  # type: ignore[arg-type]
+            if r2t_contig:
+                out_loc = r2t_flat.index_select(0, row_idx.to(torch.int64) * r2t_stride + pos_i).to(torch.int64)
+            else:
+                out_loc = req_to_token[row_idx, pos_i].to(torch.int64)
+            seq_lens = pos_i.to(torch.int32) + 1
+            for m in layouts:
+                m.out_loc.copy_(out_loc)
+                m.token_seq_lens.copy_(seq_lens)
+            logits, hidden = model.draft_forward(token, pos_i, hidden, self.last_index)
+            if i == 0:
+                step0_logits = logits
+            token = logits.argmax(dim=-1)
+            self.out_drafts[:, i + 1].copy_(token)
+        assert step0_logits is not None
+        return step0_logits
+
+    def run_dev(self, batch: PersistentBatch, n: int, idx_dev: Tensor, start_dev: Tensor) -> Tensor | None:
+        if not 0 < n <= self.size:
+            raise ValueError(f"a draft chain graph runs at most its bucket of {self.size} rows")
+        for backend in self.backends:
+            if not isinstance(_unwrap(backend), DraftChainBackend):
+                return None
+            if not cast(DraftChainBackend, backend).prepare_draft_chain_dev(batch, self.size, idx_dev):
+                return None
+        if start_dev.data_ptr() != self.starts.data_ptr() or not start_dev.is_contiguous():
+            self.starts[:n].copy_(start_dev)
+        if n < self._dirty_from:
+            self.starts[n:self._dirty_from].zero_()
+        self._dirty_from = n
+        self.graph.replay()
+        return self.out_drafts[:n]
+
+    def run_padding(self, batch: PersistentBatch) -> None:
+        """Replay this draft chain bucket on the padding row alone (for idle ranks)."""
+        for backend in self.backends:
+            backend.prepare(batch, padding_row(), PlanKey("decode", self.size))
+        if self._dirty_from > 0:
+            self.starts[:self._dirty_from].zero_()
+            self._dirty_from = 0
+        self.graph.replay()
+
+    def close(self) -> None:
+        if self.graph is not None:
+            self.graph.close()
+        self.graph, self._step0_logits = None, None
+        self._dirty_from = self.size
+
+    def padded(self, batch: PersistentBatch, model: Any, stores: Sequence[Any]) -> tuple[torch.Tensor, torch.Tensor]:
+        for store in stores:
+            store.clear(store.scratch())
+        self.starts.zero_()
+        self.out_drafts.zero_()
+        for backend in self.backends:
+            backend.prepare(batch, padding_row(), PlanKey("decode", self.size))
+        with torch.no_grad():
+            step0_logits = self._forward_chain(batch, model)
+        return step0_logits, self.out_drafts
+
+    def capture(self, batch: PersistentBatch, model: Any, stores: Sequence[Any], recorder: Any) -> None:
+        with recorder.warmup():
+            exp_logits, _ = self.padded(batch, model, stores)
+            expected_logits = exp_logits.clone()
+            for store in stores:
+                store.clear(store.scratch())
+            self.out_drafts.zero_()
+        with torch.no_grad(), recorder.capture() as graph:
+            self._step0_logits = self._forward_chain(batch, model)
+        self.graph = graph
+        with recorder.warmup():
+            for store in stores:
+                store.clear(store.scratch())
+            self.out_drafts.zero_()
+            graph.replay()
+        assert self._step0_logits is not None
+        if self.size == 1:
+            torch.testing.assert_close(self._step0_logits, expected_logits, rtol=1e-3, atol=1e-3, msg=lambda m: (
+                f"a draft chain graph replays other logits than the eager chain it recorded: {m}"))
+
+
 class DraftExtendGraphPlan:
     """The draft model's extend after a verify step replayed from ``verify`` (doc/specs/mtp.md, SGLang's
     ``EAGLEDraftExtendCudaGraphRunner``): the same D positions a lane, on the target's hidden states
@@ -354,24 +607,45 @@ class DraftExtendGraphPlan:
         self.last_index = self.first.clone()
         self.output: tuple[torch.Tensor, torch.Tensor] | None = None
         self.graph: Any = None
+        self._dirty_from = size
 
     def run(self, view: BatchPlan, input_ids: Tensor, last_index: Tensor) -> tuple[Tensor, Tensor]:
         n, steps = len(view.rows), self.verify.steps
         if view.draft_tokens != steps or not 0 < n <= self.verify.size:
             raise ValueError(f"a draft extend graph runs {steps} tokens a row, at most {self.verify.size} rows")
-        self.inputs[:n * steps].copy_(input_ids)
-        self.inputs[n * steps:].zero_()
-        self.last_index[:n].copy_(last_index)
-        self.last_index[n:].copy_(self.first[n:])
+        return self.run_fast(n, input_ids, last_index)
+
+    def run_fast(self, n: int, input_ids: Tensor, last_index: Tensor) -> tuple[Tensor, Tensor]:
+        steps = self.verify.steps
+        if not 0 < n <= self.verify.size:
+            raise ValueError(f"a draft extend graph runs {steps} tokens a row, at most {self.verify.size} rows")
+        tokens = n * steps
+        if input_ids.data_ptr() != self.inputs.data_ptr() or not input_ids.is_contiguous():
+            self.inputs[:tokens].copy_(input_ids)
+        if last_index.data_ptr() != self.last_index.data_ptr() or not last_index.is_contiguous():
+            self.last_index[:n].copy_(last_index)
+        if n < self._dirty_from:
+            self.inputs[tokens:self._dirty_from * steps].zero_()
+            self.last_index[n:self._dirty_from].copy_(self.first[n:self._dirty_from])
+        self._dirty_from = n
         self.graph.replay()
         assert self.output is not None
         logits, hidden = self.output
         return logits[:n], hidden[:n]
 
+    def run_padding(self) -> None:
+        """Replay this draft extend bucket on the padding row alone after ``verify.run_padding``."""
+        if self._dirty_from > 0:
+            self.inputs[:self._dirty_from * self.verify.steps].zero_()
+            self.last_index[:self._dirty_from].copy_(self.first[:self._dirty_from])
+            self._dirty_from = 0
+        self.graph.replay()
+
     def close(self) -> None:
         if self.graph is not None:
             self.graph.close()
         self.graph, self.output = None, None
+        self._dirty_from = self.verify.size
 
     def _forward(self, model: Any) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.verify.output is not None, "the verify graph is recorded first"
