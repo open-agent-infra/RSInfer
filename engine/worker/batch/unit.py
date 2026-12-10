@@ -13,14 +13,17 @@ parameters are what the scheduler sent (``RowDelta``); the tokens sampled last, 
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from core.contracts.records import BatchPlan, RowDelta, StateAssign, StateOps
 from core.contracts.sampling import SamplingParams
+
+if TYPE_CHECKING:
+    from core.contracts.plan import AsyncSpecBatch
 
 DEFAULT_PAGED_KIND = "kv.paged"
 """Default kind whose items are pages of ``page_size`` token slots; additional paged kinds can be
@@ -288,16 +291,87 @@ class PersistentBatch:
     def sampling(self, rows: Sequence[int]) -> list[SamplingParams]:
         return [self.rows[r].sampling for r in rows]
 
-    def record(self, rows: Sequence[int], tokens: torch.Tensor) -> None:
-        index = on_device(torch.tensor(list(rows), dtype=torch.int64) + 1, tokens.device)
-        self.tensors["last_token"][index] = tokens.to(torch.int64)
+    def has_row(self, row: int) -> bool:
+        return row in self.rows
+
+    def mark_previous(self, rows: Sequence[int]) -> None:
         for r in rows:
             self.rows[r].has_previous = True
 
+    def record(self, rows: Sequence[int], tokens: torch.Tensor) -> None:
+        index = on_device(torch.tensor(list(rows), dtype=torch.int64) + 1, tokens.device)
+        self.tensors["last_token"][index] = tokens.to(torch.int64)
+        self.mark_previous(rows)
+
     def record_dev(self, rows: Sequence[int], index_plus1: torch.Tensor, tokens: torch.Tensor) -> None:
         self.tensors["last_token"][index_plus1] = tokens.to(torch.int64)
-        for r in rows:
-            self.rows[r].has_previous = True
+        self.mark_previous(rows)
+
+    def can_advance_spec(
+        self,
+        delta: RowDelta,
+        plan: BatchPlan,
+        state: StateOps | None,
+        draft_tokens: int,
+        pending_ub: Mapping[int, int],
+        pending_drafts: AbstractSet[int],
+        dev_seeded: AbstractSet[int],
+    ) -> bool:
+        """Whether every row in ``plan`` fits within ``max_context_len`` and mounted paged slots
+        under the conservative upper bounds of unsettled speculative steps."""
+        if delta.full or self.rebuilt or self.max_context_len <= 0:
+            return False
+        removed = {int(r) for r in delta.removed.values()} if len(delta.removed) else set()
+        added = {a.row for a in delta.added} if delta.added else set()
+        added_pages: dict[tuple[int, str], int] = {}
+        if self.page_size > 0 and self.paged_kinds and state is not None:
+            for assign in state.assign:
+                if assign.kind not in self.paged_kinds:
+                    continue
+                offsets = [int(x) for x in assign.offsets.values()]
+                for i, r_assign in enumerate(int(x) for x in assign.rows.values()):
+                    cnt = offsets[i + 1] - offsets[i]
+                    if cnt > 0:
+                        key = (r_assign, assign.kind)
+                        added_pages[key] = added_pages.get(key, 0) + cnt
+        active_paged = [
+            k for k in self.paged_kinds
+            if self.page_size > 0 and (
+                any(pk == k for _, pk in added_pages) or any(k in br.ids for br in self.rows.values())
+            )
+        ]
+        for r_raw, p_raw, prev_raw in zip(plan.rows.values(), plan.positions.values(),
+                                          plan.from_previous.values(), strict=True):
+            r = int(r_raw)
+            p = int(p_raw)
+            prev = bool(prev_raw)
+            if r in removed or r in added:
+                return False
+            row = self.rows.get(r)
+            if row is None:
+                return False
+            if prev:
+                if not (row.has_drafts or r in pending_drafts):
+                    return False
+                if not row.has_previous or r not in dev_seeded:
+                    return False
+                if r in pending_ub:
+                    at_ub = pending_ub[r]
+                elif row.committed is not None:
+                    at_ub = int(row.committed)
+                else:
+                    return False
+            else:
+                if not row.has_drafts:
+                    return False
+                at_ub = p
+            if at_ub + draft_tokens > self.max_context_len:
+                return False
+            for pk in active_paged:
+                mounted_pages = len(row.ids.get(pk, ())) + added_pages.get((r, pk), 0)
+                if at_ub + draft_tokens > mounted_pages * self.page_size:
+                    return False
+        return True
 
     def invalidate(self) -> None:
         """A step failed after ``apply`` changed the batch: what it holds no longer matches what the
@@ -319,3 +393,7 @@ class Unit:
                                      config["state.kv.page_size"])
         ctx.effect(lambda: self.batch.free, label="batch tables")
         ctx.provide("worker.batch@1", self.batch)
+
+
+if TYPE_CHECKING:
+    _: type[AsyncSpecBatch] = PersistentBatch

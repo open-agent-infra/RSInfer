@@ -37,7 +37,7 @@ import torch
 
 from core.contracts.cache import HostCache
 from core.contracts.columns import Column
-from core.contracts.plan import Plan, PlanKey, PlanService, SpecDecodeContext, SpecPlugin
+from core.contracts.plan import AsyncSpecBatch, BlockDrafter, Plan, PlanKey, PlanService, SpecDecodeContext, SpecPlugin
 from core.contracts.records import BatchPlan, Capacity, Resync, RowDelta, Sampled, StateOps, StepStats
 from core.contracts.storage import StoreAttachContext, StoreAttachment
 from executors.pytorch.spec import Speculative, spec_draft_tokens
@@ -191,12 +191,41 @@ class PyTorchExecutor:
         """``0 .. n - 1`` on the device, as long as the largest decode step so far."""
         self._dec_h2d_pin: torch.Tensor | None = None
         self._dec_h2d_dev: torch.Tensor | None = None
+        self._h2d_1d_pin: torch.Tensor | None = None
+        self._h2d_1d_dev: torch.Tensor | None = None
+        self._h2d_1d_events: list[Any] = [None] * 8
+        self._h2d_1d_slot = 0
         self._pref_tok_pin: torch.Tensor | None = None
         self._d2h_ring: torch.Tensor | None = None
+        self._d2h_spec_ring: torch.Tensor | None = None
         self._event_ring: list[torch.cuda.Event] = []
         self._event_cursor = 0
         if any("cuda" in getattr(d, "capabilities", ()) for d in platform.devices()) and torch.get_num_threads() > 8:
             torch.set_num_threads(8)
+
+    def _upload_i64_1d(self, values: Sequence[int], device: torch.device) -> torch.Tensor:
+        n = len(values)
+        if device.type != "cuda":
+            return torch.tensor(values, dtype=torch.int64, device=device)
+        cap = max(n, 128)
+        if (self._h2d_1d_pin is None or self._h2d_1d_dev is None
+                or self._h2d_1d_dev.device != device or self._h2d_1d_pin.shape[1] < cap):
+            self._h2d_1d_pin = torch.empty((8, cap), dtype=torch.int64, pin_memory=True)
+            self._h2d_1d_dev = torch.empty((8, cap), dtype=torch.int64, device=device)
+            self._h2d_1d_events = [torch.cuda.Event() for _ in range(8)]
+            self._h2d_1d_slot = 0
+        slot = self._h2d_1d_slot & 7
+        ev = self._h2d_1d_events[slot]
+        if self._h2d_1d_slot >= 8 and ev is not None and not ev.query():
+            ev.synchronize()
+        self._h2d_1d_slot += 1
+        self._h2d_1d_pin[slot, :n].numpy()[:] = values
+        pin = self._h2d_1d_pin[slot, :n]
+        dev = self._h2d_1d_dev[slot, :n]
+        dev.copy_(pin, non_blocking=True)
+        if ev is not None:
+            ev.record(torch.cuda.current_stream(device))
+        return dev
 
     def _mark(self, device: torch.device) -> Mark:
         if device.type != "cuda":
@@ -213,6 +242,10 @@ class PyTorchExecutor:
 
     def synchronize(self) -> None:
         self.platform.synchronize(0)
+        if self.spec_plugin is not None:
+            self.spec_plugin.settle()
+        elif self.spec is not None:
+            self.spec.settle()  # publish surviving starts before a quiesced executor can be unloaded
 
     def poll_cache(self) -> None:
         if self.cache is not None:
@@ -224,15 +257,27 @@ class PyTorchExecutor:
 
     def submit(self, epoch: int, delta: RowDelta, plan: BatchPlan, state: StateOps) -> Step | Resync:
         start = time.perf_counter()
+        if self.spec is None and self.spec_plugin is None and plan.draft_tokens:
+            raise ValueError("a speculative plan reached a worker with speculation off (spec.algorithm)")
+        if not len(plan.rows):
+            if self.spec_plugin is not None:
+                self.spec_plugin.settle()
+            elif self.spec is not None:
+                self.spec.settle()
+            return self._empty(epoch, delta, plan, state, start)
+        check_plan(plan)
+        async_decode = False
         if self.spec_plugin is not None:
             self.spec_plugin.settle()
         elif self.spec is not None:
-            self.spec.settle()  # where the last verify left its rows (waits for it, not for its draft extend)
-        elif plan.draft_tokens:
-            raise ValueError("a speculative plan reached a worker with speculation off (spec.algorithm)")
-        if not len(plan.rows):
-            return self._empty(epoch, delta, plan, state, start)
-        check_plan(plan)
+            if plan.phase == "decode":
+                try:
+                    spec_dev: torch.device | None = self.batch.binding.buffers()["last_token"].device
+                except Exception:  # noqa: BLE001
+                    spec_dev = None
+                async_decode = self.spec.can_async_decode(delta, plan, spec_dev, state=state)
+            if not async_decode:
+                self.spec.settle()  # check() validates the verify window using the actual accepted length
         reason = self.batch.check(delta, plan)
         if reason:
             if self.idle is not None:
@@ -246,7 +291,9 @@ class PyTorchExecutor:
         begin = self._mark(device)
         self.batch.apply(delta, state)
         try:
-            return self._run(epoch, plan, state, chosen, eager, last_token, begin, start)
+            if self.spec is not None:
+                self.spec.supersede(delta, plan, is_async_decode=async_decode)
+            return self._run(epoch, plan, state, chosen, eager, last_token, begin, start, async_decode=async_decode)
         except BaseException:
             # The batch is changed and the step did not finish: a step sent after this one (with
             # sched.overlap) would run on half-changed tables. Refuse those until a full delta.
@@ -260,6 +307,8 @@ class PyTorchExecutor:
         begin = self._mark(device)
         if not reason:
             self.batch.apply(delta, state)
+            if self.spec is not None:
+                self.spec.supersede(delta, plan)
         try:
             if self.idle is not None:
                 self.idle()
@@ -274,14 +323,14 @@ class PyTorchExecutor:
                     previous, torch.empty(0))
 
     def _run(self, epoch: int, plan: BatchPlan, state: StateOps, chosen: Plan, eager: Plan, last_token: torch.Tensor,
-             begin: Mark, start: float) -> Step:
+             begin: Mark, start: float, *, async_decode: bool = False) -> Step:
         device = last_token.device
         rows = [int(r) for r in plan.rows.values()]
         num_tokens = [int(n) for n in plan.num_tokens.values()]
         positions = [int(p) for p in plan.positions.values()]
         sample_at: list[int] | None = None
         sample_mask: list[bool] | None = None
-        if self.spec is None and self.spec_plugin is None and plan.phase != "decode" and len(plan.next_tokens):
+        if self.spec_plugin is None and plan.phase != "decode" and len(plan.next_tokens):
             sample_mask = [int(token) < 0 for token in plan.next_tokens.values()]
             if not all(sample_mask):
                 sample_at = [i for i, wanted in enumerate(sample_mask) if wanted]
@@ -305,8 +354,11 @@ class PyTorchExecutor:
 
         rows_dev_cached: torch.Tensor | None = None
         end_dev: torch.Tensor | None = None
+        pos: torch.Tensor | None = None
         if plan.phase == "decode" and not len(plan.tokens) and all(n == 1 for n in num_tokens) and all(from_prev):
-            if device.type == "cuda":
+            if async_decode:
+                rows_dev_cached = self._upload_i64_1d([r + 1 for r in rows], device)
+            elif device.type == "cuda":
                 n_rows = len(rows)
                 cap = max(n_rows, int(getattr(self.batch, "max_rows", n_rows)), 128)
                 if (self._dec_h2d_pin is None or self._dec_h2d_dev is None
@@ -360,6 +412,7 @@ class PyTorchExecutor:
             else:
                 pos = on_device(torch.cat([torch.arange(p, p + n) for p, n in zip(positions, num_tokens, strict=True)]),
                                 device)
+        row_ends: torch.Tensor | None = None
         if plan.phase == "decode":  # one token per row: each row's last token is its only one
             if self.row_index is None or len(self.row_index) < len(rows):
                 self.row_index = torch.arange(max(len(rows), int(getattr(self.batch, "max_rows", len(rows)))),
@@ -370,26 +423,50 @@ class PyTorchExecutor:
         elif end_dev is not None and sample_at is None:
             last_index = end_dev - 1
         else:
-            last = torch.cumsum(torch.tensor(num_tokens), dim=0) - 1
+            ends: list[int] = []
+            acc = 0
+            for nt in num_tokens:
+                acc += nt
+                ends.append(acc - 1)
+            if self.spec is not None and sample_at is not None:
+                row_ends = end_dev - 1 if end_dev is not None else self._upload_i64_1d(ends, device)
             if sample_at is not None:
-                last = last[torch.tensor(sample_at, dtype=torch.int64)]
-            last_index = on_device(last, device)
+                ends = [ends[i] for i in sample_at]
+            last_index = self._upload_i64_1d(ends, device)
 
         counts: torch.Tensor | None = None
         if self.spec_plugin is not None and plan.phase == "decode":
             spec_ctx = SpecDecodeContext(self.batch, plan, rows, positions, input_ids, self._spec_track())
             next_token_ids, _, done = self.spec_plugin.step_decode(spec_ctx)
             counts, logits = done.lengths, next_token_ids
+            if self.stepped is not None:
+                self.stepped()
         elif self.spec_plugin is not None:
+            assert pos is not None
             next_token_ids, logits = self.spec_plugin.prefill(
                 plan, rows, num_tokens, positions, input_ids, pos, last_index
             )
+            if self.stepped is not None:
+                self.stepped()
         elif self.spec is not None and plan.phase == "decode":
-            next_token_ids, _, done = self.spec.decode(plan, rows, positions, input_ids, self._spec_track())
+            next_token_ids, _, done = self.spec.decode(
+                plan, rows, positions, input_ids, self._spec_track(),
+                rows_dev=rows_dev_cached, async_step=async_decode,
+            )
             counts, logits = done.lengths, next_token_ids
+            if self.stepped is not None:
+                self.stepped()
         elif self.spec is not None:
-            next_token_ids, logits = self.spec.prefill(plan, rows, num_tokens, positions, input_ids, pos, last_index)
+            assert pos is not None
+            sample_pos = self._upload_i64_1d(sample_at, device) if sample_at else None
+            next_token_ids, logits = self.spec.prefill(
+                plan, rows, num_tokens, positions, input_ids, pos, last_index,
+                sample_at=sample_at, row_ends=row_ends, sample_pos=sample_pos,
+            )
+            if self.stepped is not None:
+                self.stepped()
         else:
+            assert pos is not None
             try:
                 logits = chosen.run(self.batch, plan, input_ids, pos, last_index)
             except StaleGraph:
@@ -402,8 +479,8 @@ class PyTorchExecutor:
             sample_pos = pos if plan.phase == "decode" else pos[last_index]
             if sample_rows:
                 next_token_ids = self.sampler.sample(logits, self.batch.sampling(sample_rows), sample_pos)
-                if sample_at is None and rows_dev_cached is not None and hasattr(self.batch, "record_dev"):
-                    self.batch.record_dev(sample_rows, rows_dev_cached, next_token_ids)
+                if sample_at is None and rows_dev_cached is not None and isinstance(_unwrap(self.batch), AsyncSpecBatch):
+                    cast(AsyncSpecBatch, self.batch).record_dev(sample_rows, rows_dev_cached, next_token_ids)
                 else:
                     self.batch.record(sample_rows, next_token_ids)
             else:
@@ -417,6 +494,14 @@ class PyTorchExecutor:
                         or self._d2h_ring.shape[1] < n_out):
                     self._d2h_ring = torch.empty((8, cap_out), dtype=next_token_ids.dtype, pin_memory=True)
                 tokens = self._d2h_ring[epoch & 7][:n_out]
+                tokens.copy_(next_token_ids, non_blocking=True)
+            elif counts is not None and next_token_ids.ndim == 2:
+                n_out, d_out = next_token_ids.shape
+                cap_out = max(n_out, int(getattr(self.batch, "max_rows", n_out)), 128)
+                if (self._d2h_spec_ring is None or self._d2h_spec_ring.dtype != next_token_ids.dtype
+                        or self._d2h_spec_ring.shape[1] < n_out or self._d2h_spec_ring.shape[2] < d_out):
+                    self._d2h_spec_ring = torch.empty((8, cap_out, d_out), dtype=next_token_ids.dtype, pin_memory=True)
+                tokens = self._d2h_spec_ring[epoch & 7][:n_out, :d_out]
                 tokens.copy_(next_token_ids, non_blocking=True)
             else:
                 tokens = torch.empty(next_token_ids.shape, dtype=next_token_ids.dtype, pin_memory=True)
@@ -466,12 +551,23 @@ class Unit:
         batch, plans, sampler = ctx.use("worker.batch@1"), ctx.use("plan@1"), ctx.use("layers.sampler@1")
         draft_tokens = spec_draft_tokens(config, model)
         raw_plugin = getattr(model, "spec_plugin", None)
+        raw_drafter = getattr(model, "block_drafter", None)
+        if raw_plugin is not None and raw_drafter is not None:
+            raise ValueError("a model cannot expose both spec_plugin and block_drafter simultaneously")
         spec_plugin: SpecPlugin | None = cast(SpecPlugin, raw_plugin) if (draft_tokens and raw_plugin is not None) else None
+        block_drafter: BlockDrafter | None = (
+            cast(BlockDrafter, raw_drafter) if (draft_tokens and raw_drafter is not None) else None
+        )
         spec = None
         if draft_tokens and spec_plugin is None:
             if not getattr(model, "draft_tokens", 0):
                 raise ValueError(f"spec.algorithm = {config['spec.algorithm']!r}: the model drafts no tokens")
-            spec = Speculative(plans, batch, sampler, draft_tokens, model.hidden_size, model.dtype)
+            spec = Speculative(
+                plans, batch, sampler, draft_tokens, model.hidden_size, model.dtype,
+                async_overlap=bool(config["spec.async_overlap"]),
+                drafter=block_drafter,
+            )
+            ctx.on_config("spec.async_overlap", lambda value, s=spec: setattr(s, "async_overlap", bool(value)))
         spec_track_kinds = tuple(dict.fromkeys(d.kind for d in model.assembly.states if d.lifetime == "slot"))
         eager_idle = getattr(model, "idle", None)
         replay_idle = getattr(plans, "replay_idle", None)

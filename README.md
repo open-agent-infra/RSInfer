@@ -23,7 +23,8 @@
 
 ### News
 
-- **[2026-12]** **Bare-Core + Modular Package Ecosystem (`rsinfer pkg`) is live!** `RSInfer` (`master`) is now a clean, model-agnostic bare-core engine with a built-in package manager (`deploy/bin/rsinfer pkg`), paired with the official public package registry **[open-agent-infra/rsinfer-packages](https://github.com/open-agent-infra/rsinfer-packages)** (models `qwen38` & `ds1017`, optional `hicache`, SM100/CUDA/Triton/FlashInfer/DeepInfer/TileLang kernels, states, layers, and scheduling policies). Install into isolated workspaces, iterate live with `control apply --source ./ws`, and ship verified RSI wins via `pkg export` / `pkg publish`.
+- **[2026-12]** **Amazon Ergo 1.1T (`ergo`) is live!** Install `ergo` from [open-agent-infra/rsinfer-packages](https://github.com/open-agent-infra/rsinfer-packages) — powered by new core 2-step async speculative overlap and block-drafter support.
+- **[2026-12]** **Bare-Core + Modular Package Ecosystem (`rsinfer pkg`) is live!** `RSInfer` (`master`) is now a clean, model-agnostic bare-core engine with a built-in package manager (`deploy/bin/rsinfer pkg`), paired with the official public package registry **[open-agent-infra/rsinfer-packages](https://github.com/open-agent-infra/rsinfer-packages)**.
 - **[2026-12]** Our technical report, *RSInfer: Rethinking Inference Infrastructure When AI Agents Become the Systems Engineers*, is now available! Read the full PDF here: **[Technical Report (arXiv 2612.05815)](https://arxiv.org/pdf/2612.05815v1)**.
 
 ![RSInfer at a Glance](doc/figures/fig1_headline.png)

@@ -23,7 +23,8 @@
 
 ### 最新动态
 
-- **[2026-12]** **裸核心 + 模块化包生态（`rsinfer pkg`）现已上线！** `RSInfer`（`master`）精简为领域无关的微内核与通用运行底座，内置模块化包管理器（`deploy/bin/rsinfer pkg`），并配套官方公开包仓库 **[open-agent-infra/rsinfer-packages](https://github.com/open-agent-infra/rsinfer-packages)**（涵盖 `qwen38`、`ds1017`、`hicache` 以及 SM100/CUDA/Triton/FlashInfer/DeepInfer/TileLang 算子包与状态/层/策略包）。支持按需装配隔离工作区、实时热改（`control apply --source ./ws`）以及将验证通过的 RSI 成果一键导出发布（`pkg export` / `pkg publish`）。
+- **[2026-12]** **Amazon Ergo 1.1T（`ergo`）现已上线！** 从 [open-agent-infra/rsinfer-packages](https://github.com/open-agent-infra/rsinfer-packages) 一键安装，核心新增 2-step 异步投机重叠与通用块草稿模型支持。
+- **[2026-12]** **裸核心 + 模块化包生态（`rsinfer pkg`）现已上线！** `RSInfer`（`master`）精简为领域无关的微内核与通用运行底座，内置模块化包管理器（`deploy/bin/rsinfer pkg`），并配套官方公开包仓库 **[open-agent-infra/rsinfer-packages](https://github.com/open-agent-infra/rsinfer-packages)**。
 - **[2026-12]** RSInfer 技术报告 *RSInfer: Rethinking Inference Infrastructure When AI Agents Become the Systems Engineers* 现已正式发布！点击阅读完整 PDF：**[技术报告（arXiv 2612.05815）](https://arxiv.org/pdf/2612.05815v1)**。
 
 ![RSInfer 全景概览](doc/figures/fig1_headline.png)
