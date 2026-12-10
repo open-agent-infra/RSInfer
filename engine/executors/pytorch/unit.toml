@@ -11,9 +11,13 @@ services = ["executor@1"]
 services = ["worker.batch@1", "plan@1", "layers.sampler@1", "model@1"]
 optional = ["state.host_cache@1"]
 
+[capabilities]
+accept_config = true
+
 [config]
-# Speculative decoding: built-in chain ("eagle") or a model-provided SpecPlugin.
-"spec.algorithm" = { type = "str", default = "", binding = "startup", doc = "Speculative decoding algorithm: \"\" (off, the default), \"eagle\" (built-in chain), or a custom algorithm handled by model.spec_plugin." }
+# Speculative decoding: built-in chain ("eagle"), a model-provided BlockDrafter, or a SpecPlugin.
+"spec.algorithm" = { type = "str", default = "", binding = "startup", doc = "Speculative decoding algorithm: \"\" (off, the default), \"eagle\" (built-in chain), or a custom algorithm handled by model.block_drafter / model.spec_plugin." }
 "spec.num_steps" = { type = "int", default = 3, binding = "startup", doc = "Draft steps per decode iteration." }
 "spec.eagle_topk" = { type = "int", default = 1, binding = "startup", doc = "Branching factor for built-in chain speculation (only 1 is supported)." }
 "spec.num_draft_tokens" = { type = "int", default = 4, binding = "startup", doc = "Tokens a decode row verifies per step (num_steps + 1 for a chain)." }
+"spec.async_overlap" = { type = "bool", default = true, binding = "live", doc = "Skip host settle() synchronization between consecutive CUDA-graph speculative decode steps by tracking committed positions on the device." }
