@@ -61,7 +61,12 @@ def test_log_rotation_and_exit_are_independent_of_inherited_stdout(tmp_path: Pat
             client.call.assert_awaited_once()
             async with asyncio.timeout(3):
                 path = rec.run_dir / "log"
-                while not path.is_file() or not path.read_bytes().endswith(b"end"):
+                while True:
+                    try:
+                        if path.read_bytes().endswith(b"end"):
+                            break
+                    except FileNotFoundError:
+                        pass
                     await asyncio.sleep(0.01)
             paths = sorted(rec.run_dir.glob("log*"))
             assert len(paths) == 3 and all(p.stat().st_size <= 1024 for p in paths)
