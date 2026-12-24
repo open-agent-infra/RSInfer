@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 from core.contracts.state import StateDecl
-from core.contracts.tensor import Binding
+from core.contracts.tensor import Binding, Tensor
 
 
 class StateStore(Protocol):
@@ -77,6 +77,57 @@ class StateHolder(Protocol):
     def items(self, kind: str) -> int:
         """What ``size`` gave ``kind``; 0 if it was not sized."""
         ...
+
+
+@dataclass(frozen=True)
+class TransferBufferDesc:
+    """Self-describing contiguous state buffer slice exposed by a ``TransferableStore``.
+
+    Item ``i`` occupies rows ``(i + 1) * per_item_rows .. (i + 2) * per_item_rows`` (row/item 0 is
+    the scratch/padding item) at byte address ``base_ptr + (i + 1) * item_stride_bytes``.
+    """
+
+    kind: str
+    key: str
+    tensor: Tensor
+    base_ptr: int
+    storage_ptr: int
+    storage_nbytes: int
+    item_stride_bytes: int
+    per_item_rows: int
+    shape: tuple[int, ...]
+    dtype_str: str
+    optional: bool = False
+
+
+@runtime_checkable
+class TransferFence(Protocol):
+    """An asynchronous store must drain producers before transfer and reset reused destinations."""
+
+    def synchronize_commit(self) -> None: ...
+    def prepare_import_slots(self, items: Sequence[int]) -> None: ...
+
+
+class TransferableStore(Protocol):
+    """Trait implemented by state stores that can participate in zero-copy / RDMA / ZMQ transfers.
+
+    Allows transfer services (e.g. ``state.pd_transfer``) to introspect any store generically
+    without hardcoding store-specific internal attributes such as ``store.conv`` or ``store.tensors``.
+    """
+
+    def transfer_buffers(self, *, optional_layers: frozenset[int] = frozenset()) -> Sequence[TransferBufferDesc]:
+        """Return deterministic, sorted buffer descriptors for every transferable tensor in this store."""
+        ...
+
+
+@runtime_checkable
+class BulkSlotStore(TransferableStore, Protocol):
+    """Contiguous [layer, slot, ...] pools. Slot zero is the padding row."""
+
+    generation: int
+
+    def item_views(self, item: int) -> Mapping[int, Mapping[str, Tensor]]: ...
+    def bulk_slot_buffers(self) -> tuple[list[int], int, dict[str, Tensor]] | None: ...
 
 
 @dataclass(frozen=True)

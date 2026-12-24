@@ -171,7 +171,7 @@ class Backend(Protocol):
     pre-step cross-rank transfers outside CUDA graph capture, or ``CommitBackend``
     (``commit(steps, track_steps)``) for speculative verification state commits."""
 
-    def release_graphs(self) -> None:
+    def release_graphs(self) -> object:
         """Drop the fixed buffers of the graph buckets (``binding`` moves on). The plan calls it once
         the graphs recorded over them are closed."""
         ...

@@ -15,6 +15,7 @@ import msgspec
 
 ORDER = "policy.order@1"
 COMPOSE = "policy.compose@1"
+PACING = "policy.pacing@1"
 
 
 class Candidate(msgspec.Struct, frozen=True):
@@ -57,6 +58,15 @@ class StepView(msgspec.Struct, frozen=True):
     count against it, as in sglang's steps that do not mix."""
     free_rows: int
     """Rows of the persistent batch a waiting request can be admitted to."""
+    domain: int = 0
+    wave: int = 0
+    """Planning retries of the same unsubmitted step have the same wave."""
+
+
+class PacingPolicy(Protocol):
+    def defer(self, streak: int, active: int, queued: Sequence[int], budget: int) -> bool:
+        """Whether to give decoding another step before coordinating a prefill."""
+        ...
 
 
 class ComposePolicy(Protocol):
