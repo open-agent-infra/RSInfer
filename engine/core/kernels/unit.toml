@@ -6,3 +6,6 @@ entry = "core.kernels.unit:Unit"
 
 [provides]
 services = ["kernels.catalog@1"]
+
+[config]
+"kernels.dispatch" = { type = "dict", default = {}, binding = "startup", doc = "Offline target, implementation revisions and disjoint solution ranges." }

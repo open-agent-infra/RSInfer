@@ -37,10 +37,13 @@ from core.contracts.requests import REQUESTS, TOKENS, AbortRequest, Requests, To
 from core.contracts.serving import ReturnRoute
 from core.ipc.channels import ChannelReader, ChannelWriter
 from core.ipc.config import IpcTunables
-from core.ipc.records import RecordBuilder, decode_record, encode_record, read_sections
+from core.ipc.records import RecordBuilder, decode_record, encode_record, prewarm_decoder, read_sections
 from core.ipc.rpc import SyncRpcClient
 from core.ipc.stream import StreamAddress
 from core.supervisor.protocol import Found, Lookup, control_registry
+
+
+prewarm_decoder(TokenEvents)
 
 
 class Channel(Protocol):
@@ -80,16 +83,29 @@ class _Send:
     done: Callable[[int | BaseException | None], None]
     data: bytes | None = None
     """The record, encoded at the first try and reused while it waits (its sequence stays)."""
-    sent: bool = False
+    sent_to: int | None = None
     cancelled: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
     """Orders the I/O thread's check-and-write against the caller giving up."""
 
-    def cancel(self) -> bool:
-        """The caller gave up. Whether it had already gone out: then the scheduler has it."""
+    def cancel(self) -> int | None:
         with self.lock:
             self.cancelled = True
-            return self.sent
+            return self.sent_to
+
+
+class CancelledAfterSend(asyncio.CancelledError):
+    """The scheduler owns this request and a cancellation has been enqueued."""
+
+    def __init__(self, incarnation: int):
+        super().__init__()
+        self.incarnation = incarnation
+
+
+@dataclass
+class SchedulerGeneration:
+    target: StreamAddress | None = None
+    incarnation: int = 0
 
 
 class StepChannel:
@@ -100,7 +116,7 @@ class StepChannel:
     ``None``. So one request waiting for a scheduler holds up no other, and no token."""
 
     def __init__(self, local: HostId, tokens: ChannelReader, directory: Directory, *,
-                 tun: IpcTunables | None = None) -> None:
+                 tun: IpcTunables | None = None, generation: SchedulerGeneration | None = None) -> None:
         self.local, self.tokens, self.directory = local, tokens, directory
         self.tun = tun or IpcTunables()
         self.context: zmq.Context[zmq.Socket[bytes]] | None = None
@@ -108,9 +124,7 @@ class StepChannel:
         self.writer: ChannelWriter | None = None
         self.sequence = 0
         self.closed = False
-        self.incarnation = 0
-        self._target: StreamAddress | None = None
-        """The scheduler's reader ``requests`` the latest request went to."""
+        self.generation = generation or SchedulerGeneration()
         self._producers = 0
         """Producers of tokens seen."""
         self._outbox: queue.SimpleQueue[_Send] = queue.SimpleQueue()
@@ -120,6 +134,10 @@ class StepChannel:
         self._thread: threading.Thread | None = None
 
     # ------------------------------------------------------------ I/O thread
+
+    @property
+    def incarnation(self) -> int:
+        return self.generation.incarnation
 
     def _open(self) -> None:
         self.context = zmq.Context()
@@ -141,11 +159,11 @@ class StepChannel:
         return found.value.address
 
     def _moved_to(self, address: StreamAddress | None) -> None:
-        if address is None or address == self._target:
+        if address is None or address == self.generation.target:
             return
-        if self._target is not None:
-            self.incarnation += 1
-        self._target = address
+        if self.generation.target is not None:
+            self.generation.incarnation += 1
+        self.generation.target = address
         assert self.writer is not None
         if self.writer.address not in (None, address):
             self.writer.abandon()  # still connected to the replaced one: connect to this one next
@@ -176,11 +194,11 @@ class StepChannel:
                     pending.popleft()
                     item.done(e)
                     continue
-                item.sent = True
+                self._moved_to(self.writer.address)
+                item.sent_to = self.incarnation
             pending.popleft()
             self.sequence += 1
-            self._moved_to(self.writer.address)
-            item.done(self.incarnation)
+            item.done(item.sent_to)
 
     def _read(self, wait: float) -> tuple[int, TokenEvents] | None:
         data = self.tokens.read(timeout=wait)
@@ -213,7 +231,7 @@ class StepChannel:
                     except queue.Empty:
                         break
                 self._flush(pending)
-                wait = 0.0005 if pending else 0.001
+                wait = 0.0001 if pending else 0.0002
                 if not reading:
                     time.sleep(wait)
                     continue
@@ -286,9 +304,11 @@ class StepChannel:
         except asyncio.CancelledError:
             # Not sent yet: it never will be. Sent already: the scheduler has requests nobody
             # waits for any more, so it is told to drop them.
-            if item.cancel() and requests.new:
+            sent = item.cancel()
+            if sent is not None and requests.new:
                 drop = Requests(abort=[AbortRequest(r.request, "the client went away") for r in requests.new])
                 self._outbox.put(_Send(drop, time.monotonic() + self.tun.rpc_timeout_s, lambda _: None))
+                raise CancelledAfterSend(sent) from None
             raise
 
     async def receive(self) -> tuple[int, TokenEvents]:

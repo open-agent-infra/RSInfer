@@ -20,6 +20,7 @@ class DecodeStatus:
     decoded_ids: list[int] = field(default_factory=list[int])
     read_offset: int = 0
     surr_offset: int = 0
+    _surr_cache: tuple[int, int, str] = (0, 0, "")
 
     def finish_decoded(self, read_str: str, surr_str: str, final: bool) -> str:
         new_text = read_str[len(surr_str):]
@@ -32,8 +33,13 @@ class DecodeStatus:
     def decode(self, tokenizer: Tokenizer, tokens: Sequence[int], final: bool) -> str:
         self.decoded_ids.extend(tokens)
         read_str = tokenizer.decode(self.decoded_ids[self.surr_offset:])
-        surr_str = ("" if self.surr_offset == self.read_offset
-                    else tokenizer.decode(self.decoded_ids[self.surr_offset:self.read_offset]))
+        if self.surr_offset == self.read_offset:
+            surr_str = ""
+        elif self._surr_cache[:2] == (self.surr_offset, self.read_offset):
+            surr_str = self._surr_cache[2]
+        else:
+            surr_str = tokenizer.decode(self.decoded_ids[self.surr_offset:self.read_offset])
+            self._surr_cache = (self.surr_offset, self.read_offset, surr_str)
         return self.finish_decoded(read_str, surr_str, final)
 
 

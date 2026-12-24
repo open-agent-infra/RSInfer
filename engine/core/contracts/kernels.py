@@ -88,11 +88,14 @@ class Catalog(Protocol):
         """Add a definition or a solution; the returned undo removes it (a reload re-registers)."""
         ...
     def select(self, definition: str, shape: Mapping[str, int], backend: str = "auto", *,
-               capture: bool = False) -> Selected:
+               capture: bool = False, phase: str = "", rows: int = 1) -> Selected:
         """``auto``: a fitting solution, else the reference (``fallback``). A named backend: one of
         its solutions that fits, or ``LookupError``; never the reference in its place. ``capture``:
         the choice for a step replayed from a graph, among the capturable solutions only (those
         that require ``CAPTURE`` fit only here); ``LookupError`` when there is none."""
+        ...
+    def optional(self, definition: str, shape: Mapping[str, int], backend: str, phase: str) -> str | None:
+        """Return the target's optional solution ID if registered and usable by this backend."""
         ...
     def resolve(self, solution: str) -> KernelFn: ...
     def describe(self, solution: str) -> Solution: ...
@@ -100,6 +103,6 @@ class Catalog(Protocol):
         """The ids of the solutions ``call`` runs inside the scope: what a forward pass uses besides
         the solutions its backends fixed (a plan checks that they are capturable)."""
         ...
-    def sources(self) -> list[str]:
+    def sources(self, solutions: set[str] | None = None) -> list[str]:
         """The units that registered something: what a plan built from the catalog was built with."""
         ...

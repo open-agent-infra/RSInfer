@@ -7,9 +7,15 @@ entry = "worker.batch.unit:Unit"
 [provides]
 services = ["worker.batch@1"]
 
+[capabilities]
+accept_config = true
+
 [config]
 "batch.max_rows" = { type = "int", default = 64, binding = "startup", doc = "Rows of the persistent batch (running requests)" }
 "batch.max_context_len" = { type = "int", default = 4096, binding = "startup", doc = "Tokens of one request (prompt and output); a row holds the whole pages for them" }
+"batch.fast_assign_ring" = { type = "bool", default = false, binding = "live", doc = "Use persistent 16-slot dual-event-fenced pinned+device H2D rings for kv.paged, slots.*, and last_token updates instead of per-step pin_memory() allocations." }
+"batch.triton_all_page_assign" = { type = "bool", default = false, binding = "live", doc = "Dispatch Triton assign_pages for any positive kv.paged assignment (ids >= 1) instead of falling back to multi-kernel repeat_interleave below 64 pages." }
+"batch.max_retired_ring_bytes" = { type = "int", default = 16777216, binding = "live", doc = "Maximum per-side bytes held by in-flight retired H2D upload rings before capacity growth drains the oldest retired ring in FIFO order." }
 
 [reads]
 config = ["state.kv.page_size"]
