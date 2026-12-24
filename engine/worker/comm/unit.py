@@ -19,10 +19,12 @@ kernels. Every rank calls collectives in the same order: a step is one forward o
 
 from __future__ import annotations
 
+from core.context.resources import ResourceKind
+
 import datetime
 import math
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -38,6 +40,7 @@ class Group:
         self.size, self.rank = size, rank
         self.device_group = device_group
         """The ``ProcessGroup`` for tensors where they are (NCCL); ``None``: they go through the host."""
+        self._reducer: Callable[[torch.Tensor], torch.Tensor | None] | None = None
         self.collectives = 0
         """How many ``gather`` and ``reduce`` calls this rank made: equal on every rank after a step."""
 
@@ -48,7 +51,10 @@ class Group:
         if self.size == 1:
             return list(tensors), [n]
         self.collectives += 1
-        counts = self._all_gather(torch.tensor([n], dtype=torch.int64)).tolist()
+        # The counts ride the cards' group too when there is one: a host exchange here is a per-step
+        # round-trip through gloo that device-side timings never see.
+        device = tensors[0].device if self.device_group is not None and tensors[0].is_cuda else "cpu"
+        counts = self._all_gather(torch.tensor([n], dtype=torch.int64, device=device)).tolist()
         width = max(counts)
         out: list[torch.Tensor] = []
         for t in tensors:
@@ -64,18 +70,49 @@ class Group:
             out.append(kept.view(t.dtype).reshape(sum(counts), *t.shape[1:]))
         return out, counts
 
+    def register(self, reducer: Callable[[torch.Tensor], torch.Tensor | None]) -> Callable[[], None]:
+        if self._reducer is not None:
+            raise ValueError("more than one all-reduce provider")
+        self._reducer = reducer
+
+        def undo() -> None:
+            self._reducer = None
+
+        return undo
+
     def reduce(self, tensor: torch.Tensor) -> torch.Tensor:
-        """The sum of the ranks' ``tensor`` (the same shape on every rank; fp32 or an integer type)."""
+        """The sum of the ranks' ``tensor`` (the same shape on every rank)."""
         if self.size == 1:
             return tensor
         self.collectives += 1
+        if self._reducer is not None and (result := self._reducer(tensor)) is not None:
+            return result
         if self.device_group is not None and tensor.is_cuda:
             out = tensor.clone()
             dist.all_reduce(out, group=self.device_group)
             return out
-        out = tensor.cpu().clone()
+        orig_dtype = tensor.dtype
+        out = tensor.cpu().float() if orig_dtype in (torch.bfloat16, torch.float16) else tensor.cpu().clone()
         dist.all_reduce(out)
-        return out.to(tensor.device)
+        return out.to(device=tensor.device, dtype=orig_dtype)
+
+    def broadcast(self, tensor: torch.Tensor, src: int = 0) -> torch.Tensor:
+        """Broadcast ``tensor`` in place from ``src`` to every rank in the group."""
+        if self.size == 1 or tensor.numel() == 0:
+            return tensor
+        self.collectives += 1
+        if self.device_group is not None and tensor.is_cuda:
+            if tensor.is_contiguous():
+                dist.broadcast(tensor, src=src, group=self.device_group)
+                return tensor
+            buf = tensor.contiguous()
+            dist.broadcast(buf, src=src, group=self.device_group)
+            tensor.copy_(buf)
+            return tensor
+        host = tensor.cpu().contiguous()
+        dist.broadcast(host, src=src)
+        tensor.copy_(host.to(device=tensor.device, dtype=tensor.dtype))
+        return tensor
 
     def _all_gather(self, tensor: torch.Tensor) -> torch.Tensor:
         """``[size * n, ...]``: every rank's ``tensor`` ``[n, ...]``, in rank order."""
@@ -127,7 +164,13 @@ class Unit:
         size = config["comm.size"]
         if size < 1:
             raise ValueError(f"comm.size = {size} must be at least 1")
-        group = Group() if size == 1 else join(size, ctx.instance.proc.index, config["comm.rendezvous"],
-                                               config["comm.device_backend"], config["comm.timeout_s"])
-        ctx.effect(lambda: lambda: leave(group), label="device group")
+        if size == 1:
+            group = Group()
+        else:
+            rank = ctx.instance.proc.index
+            address, backend = config["comm.rendezvous"], config["comm.device_backend"]
+            timeout = config["comm.timeout_s"]
+            group = ctx.retain("device group", (Group, rank, size, address, backend, timeout),
+                               lambda: join(size, rank, address, backend, timeout), leave,
+                               kind=ResourceKind.HANDLE)
         ctx.provide("comm.group@1", group)

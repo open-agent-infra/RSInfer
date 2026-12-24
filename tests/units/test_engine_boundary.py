@@ -72,6 +72,10 @@ _FORBIDDEN_IMPORT_ROOTS = frozenset({
     "models",
     "layers",
 })
+# Optional lazy-loaded Triton helper used only when req_to_token.is_cuda and find_spec("triton") is not None.
+_OPTIONAL_TRITON_HELPERS = frozenset({
+    Path("engine/worker/batch/page_assignment.py"),
+})
 
 
 def test_engine_contains_no_concrete_model_identifiers() -> None:
@@ -101,16 +105,17 @@ def test_engine_has_no_reverse_package_or_accelerator_imports() -> None:
     violations: list[str] = []
     for path in sorted(ENGINE.rglob("*.py")):
         rel = path.relative_to(REPO)
+        forbidden = _FORBIDDEN_IMPORT_ROOTS - ({"triton"} if rel in _OPTIONAL_TRITON_HELPERS else set())
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(rel))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     root = alias.name.split(".", 1)[0]
-                    if root in _FORBIDDEN_IMPORT_ROOTS:
+                    if root in forbidden:
                         violations.append(f"{rel}:{node.lineno}: import {alias.name}")
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 root = node.module.split(".", 1)[0]
-                if root in _FORBIDDEN_IMPORT_ROOTS:
+                if root in forbidden:
                     violations.append(f"{rel}:{node.lineno}: from {node.module} import ...")
             elif (
                 isinstance(node, ast.Call)
@@ -121,9 +126,14 @@ def test_engine_has_no_reverse_package_or_accelerator_imports() -> None:
                 and isinstance(node.args[0].value, str)
             ):
                 root = node.args[0].value.split(".", 1)[0]
-                if root in _FORBIDDEN_IMPORT_ROOTS:
+                if root in forbidden:
                     violations.append(f"{rel}:{node.lineno}: import_module({node.args[0].value!r})")
     assert violations == [], f"forbidden reverse/accelerator import(s) in engine/: {violations}"
+    # Optional Triton helpers must never be imported at top level by any engine module.
+    batch_tree = ast.parse((ENGINE / "worker" / "batch" / "unit.py").read_text(encoding="utf-8"))
+    for stmt in batch_tree.body:
+        if isinstance(stmt, ast.ImportFrom) and stmt.module and "page_assignment" in stmt.module:
+            raise AssertionError("worker/batch/unit.py must import page_assignment lazily, not at top level")
 
 
 def test_frontend_http_model_default_is_model_agnostic() -> None:
