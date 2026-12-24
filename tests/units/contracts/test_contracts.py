@@ -7,10 +7,14 @@ from __future__ import annotations
 import ast
 import shutil
 from pathlib import Path
+from typing import Any, cast
+
+import pytest
 
 from core.common.framework import FrameworkModules
 from core.common.ids import HostId
 from core.contracts.columns import Column, DType, ragged
+from core.contracts.policy import PACING, StepView
 from core.contracts.records import (
     STEP_PLAN,
     AddedRow,
@@ -21,6 +25,7 @@ from core.contracts.records import (
     StateOps,
 )
 from core.contracts.sampling import SamplingParams
+from core.contracts.storage import TransferBufferDesc
 from core.ipc.records import RecordBuilder, decode_record, encode_record, read_sections
 from core.manifest.checks import check_tree
 from core.supervisor import HostSpec, Mesh, RankPlacement, RoleSpec, Topology
@@ -116,3 +121,24 @@ def test_each_contract_module_reaches_only_its_own_seam() -> None:
                                             if m.startswith(prefix) and m != name}
                for name in modules}
     assert reached == REACHES
+
+
+def test_extended_contract_defaults_and_sampling_validation() -> None:
+    """Additive contract fields stay backward-compatible with defaults and validate sampling ranges."""
+    default_sp = SamplingParams(temperature=0.0, top_k=0)
+    assert default_sp.top_k == -1
+    assert not default_sp.has_output_penalties
+    assert default_sp.suppress_stop_ids == () and default_sp.stop_before_position == 0
+
+    penalized = SamplingParams(presence_penalty=0.5, suppress_stop_ids=(1, 2), stop_before_position=8)
+    assert penalized.has_output_penalties
+    with pytest.raises(ValueError, match="temperature"):
+        SamplingParams(temperature=-0.1)
+    with pytest.raises(ValueError, match="repetition_penalty"):
+        SamplingParams(repetition_penalty=0.0)
+
+    view = StepView(waiting=[], prefilling=[], decoding=[], token_budget=64, free_rows=4)
+    assert PACING == "policy.pacing@1" and view.domain == 0 and view.wave == 0
+
+    desc = TransferBufferDesc("kv.paged", "k", cast(Any, object()), 0, 0, 0, 16, 1, (2, 4), "bf16")
+    assert desc.optional is False and desc.kind == "kv.paged"
