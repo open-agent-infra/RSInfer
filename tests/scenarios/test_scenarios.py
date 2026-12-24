@@ -237,8 +237,11 @@ def test_6_a_patch_is_checked_before_anything_runs(tmp_path: Path) -> None:
             s.edit("scn/policy_fcfs/unit.py", BROKEN_IMPORT, "")
             good = await s.client.check(await s.change())
             assert not isinstance(good, Failed), good
+            preview = (await s.client.apply(await s.change(), dry_run=True)).unwrap().result
+            assert preview.new_identity == good.value.candidate and preview.plan == good.value.plan
             r = await s.apply()
             assert r.status == "committed" and r.new_identity == good.value.candidate
+            assert r.plan == good.value.plan
 
     run(main())
 

@@ -90,6 +90,8 @@ def make():
     with open(os.environ["TOYC_BUILD_LOG"], "a") as f:
         f.write(f"built {__file__}\\n")  # where this code was loaded from: the change's snapshot
     if os.environ.get("TOYC_BUILD_FAIL"):
+        sys.stderr.write("toyc.builder: intentional failure on build\\n")
+        sys.stderr.flush()
         sys.exit(3)
 ''',
     "toyc/__init__.py": "",
@@ -385,14 +387,15 @@ class Cluster:
     async def start_agent(self, host: str, platform: dict[str, object] | None = None) -> Agent:
         root = self.tmp / host / "snapshots"
         env = {**os.environ, "PYTHONPATH": str(ENGINE)}
-        process = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "core.nodeagent", "--host", host, "--address", ADDRESS,
-            "--supervisor", self.sup.address, "--root", str(root),
-            "--platform", json.dumps(platform or {"name": "fake", "versions": {"driver": "0"}}),
-            "--tunables", json.dumps(self.agent_tunables),
-            env=env, start_new_session=True,
-            stdout=open(self.tmp / f"agent-{host}.log", "wb"), stderr=asyncio.subprocess.STDOUT,
-        )
+        with open(self.tmp / f"agent-{host}.log", "wb") as log:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "core.nodeagent", "--host", host, "--address", ADDRESS,
+                "--supervisor", self.sup.address, "--root", str(root),
+                "--platform", json.dumps(platform or {"name": "fake", "versions": {"driver": "0"}}),
+                "--tunables", json.dumps(self.agent_tunables),
+                env=env, start_new_session=True,
+                stdout=log, stderr=asyncio.subprocess.STDOUT,
+            )
         agent = self.agents[host] = Agent(host, process, root)
         return agent
 

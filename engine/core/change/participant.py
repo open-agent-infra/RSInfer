@@ -28,15 +28,16 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import IO, TYPE_CHECKING, Any, Literal
 
 import msgspec
 
-from core.change.build import signal_session
+from core.change.build import adopt_descendants, signal_session
 from core.change.config import ChangeTunables
 from core.change.protocol import (
     Abort,
@@ -57,6 +58,7 @@ from core.change.protocol import (
     QueryDecision,
     Resume,
     Resumed,
+    execution_key,
 )
 from core.change.types import ProcActions, UnitAction
 from core.common.ids import Identity, UnitId
@@ -90,7 +92,7 @@ def _chain(*parts: Iterator[None]) -> Iterator[None]:
 
 
 Phase = Literal["preparing", "prepared", "draining", "drained", "pausing", "paused", "executed", "undone",
-                "committed"]
+                "committed", "fenced"]
 type _Slices = tuple[str, Iterator[object]]
 """What is being prepared (for diagnostics), and the iterator that does one slice per ``next()``."""
 
@@ -114,6 +116,7 @@ class _Change:
     deadline: float
     timeout_s: float
     phase: Phase = "preparing"
+    crossed: bool = False
     staged: bool = False
     prepared_actions: list[UnitAction] = field(default_factory=list[UnitAction])
     """``prepare()`` was called on these (even if it raised): one ``abort()`` each undoes
@@ -222,7 +225,7 @@ class Participant:
             return fail(COMPONENT, "prepare", "change already finished", code="change.finished")
         c = _Change(msg.change_id, msg.identity, msg.actions, 0.0, msg.coordinator_timeout_s)
         a = msg.actions
-        builds = self._builds(a, self._code_root_for(msg.identity))
+        builds = self._builds(a, self._code_root_for(msg.identity), skip=msg.skip_builds)
         removed = set(a.reload.units_to_remove) if a.reload else set[UnitId]()
         orphans = sorted({ua.unit for ua in a.actions if ua.unit in removed})
         if orphans:
@@ -241,6 +244,7 @@ class Participant:
                 r = self.rt.config.stage(c.config_now)
                 if isinstance(r, Failed):
                     return r
+            self.rt.resources.begin(c.id)
             if a.stage:  # one new unit per slice, the old version serving in between (§4.6)
                 changed = a.reload.changed_modules if a.reload else []
                 staging = self.rt.stage_in_slices(a.stage, code_root=self._code_root_for(msg.identity),
@@ -276,14 +280,19 @@ class Participant:
         else:
             c.slicing.append((f"{ua.unit}.{ua.action}", iter(out)))
 
-    def _builds(self, a: ProcActions, code_root: str | None) -> Iterator[None] | None:
+    def _builds(self, a: ProcActions, code_root: str | None,
+                *, skip: Iterable[UnitId] = ()) -> Iterator[None] | None:
         """The ``build`` steps (``UnitSection.build``) of the units this change loads here: those it
         reloads, and those it adds to a process that already serves. At a process's start nothing is
         served yet, and the load itself builds."""
         specs = [*(a.reload.units_to_reload if a.reload else []), *(a.reload.units_to_add if a.reload else [])]
         if self.rt.snapshot().units:
             specs += a.stage
-        steps = dict.fromkeys((s.id, s.manifest.unit.build) for s in specs if s.manifest.unit.build)
+        skipped = set(skip)
+        steps = dict.fromkeys(
+            (s.id, s.manifest.unit.build) for s in specs
+            if s.manifest.unit.build and s.id not in skipped
+        )
         if not steps or code_root is None:
             return None
         return self._run_builds(list(steps), code_root)
@@ -293,25 +302,46 @@ class Participant:
         another, polled once per slice: this process keeps serving, and holds no lock and no GIL
         the build needs. Its output goes where this process's goes. A step that exits non-zero
         fails the change before anything paused; an undo (``close``) stops the one running (``_stop_build``)."""
-        env = {**os.environ, "PYTHONPATH": code_root}
+        adopt_descendants()
+        env = {**os.environ, "PYTHONPATH": code_root, "CUDA_VISIBLE_DEVICES": ""}
+        devices = self.rt.platform.devices() if self.rt.platform is not None else []
+        if devices and "cuda" in devices[0].capabilities:
+            sm = next((c[3:] for c in devices[0].capabilities if c.startswith("sm_") and len(c) >= 5 and c[3:].isdigit()), None)
+            if sm is None:
+                raise StagingFailed(fail(COMPONENT, "prepare",
+                                         f"no sm_ architecture reported for CUDA device {devices[0].name!r} "
+                                         f"(capabilities {devices[0].capabilities}); cannot target its build steps",
+                                         subject=str(self.host.spec.proc), code="change.build_failed"))
+            env.update(RSINFER_BUILD_SM=sm, RSINFER_BUILD_SMS=str(devices[0].multiprocessors),
+                       TORCH_CUDA_ARCH_LIST=f"{sm[:-1]}.{sm[-1]}")
         for unit, entry in steps:
             t0 = time.monotonic()
             # Its own session: an undo stops it and whatever it started (ninja, the compilers); it
             # does so itself should this process be gone by then (``core.change.build``).
-            proc = subprocess.Popen([sys.executable, "-P", "-s", "-m", "core.change.build", entry,
-                                     str(self.tun.build_stop_grace_s)], env=env,
-                                    stdin=subprocess.DEVNULL, start_new_session=True)
-            try:
-                while proc.poll() is None:
-                    yield
-            finally:
-                if proc.returncode is None:
+            with tempfile.TemporaryFile(mode="w+b") as log:
+                forwarded = 0
+                proc = subprocess.Popen([sys.executable, "-P", "-s", "-m", "core.change.build", entry,
+                                         str(self.tun.build_stop_grace_s)], env=env,
+                                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                        start_new_session=True)
+                try:
+                    while not _exited(proc.pid):
+                        forwarded = _forward_build_log(log, forwarded, max_bytes=262_144)
+                        yield
+                finally:
+                    # Keep the leader unreaped until even a SIGKILLed builder's compiler session is empty.
                     self._stop_build(proc)
-            took = time.monotonic() - t0
-            if proc.returncode != 0:
-                raise StagingFailed(fail(COMPONENT, "prepare", f"{unit}: its build step {entry} exited with "
-                                         f"{proc.returncode} after {took:.1f}s; its output is in this process's log",
-                                         subject=str(unit), code="change.build_failed"))
+                    forwarded = _forward_build_log(log, forwarded)
+                took = time.monotonic() - t0
+                if proc.returncode != 0:
+                    tail = _tail_build_log(log)
+                    detail = f"\n{tail}" if tail else "; its output is in this process's log"
+                    raise StagingFailed(fail(
+                        COMPONENT, "prepare",
+                        f"{self.host.spec.proc}: {unit}: its build step {entry} exited with "
+                        f"{proc.returncode} after {took:.1f}s{detail}",
+                        subject=str(unit), code="change.build_failed",
+                    ))
             print(f"core.change: {unit}: build step {entry} done in {took:.1f}s", file=sys.stderr, flush=True)
 
     def _stop_build(self, proc: subprocess.Popen[bytes]) -> None:
@@ -400,6 +430,9 @@ class Participant:
         before = len(self.diagnostics)
         try:
             self._undo_actions(c)
+            if self.rt.resources.pending == c.id and len(self.diagnostics) == before:
+                self.rt.resources.finish(c.id)
+                self.rt.reclaim_memory()
         except Exception as e:  # noqa: BLE001 - cleanup failures also prevent resuming
             self.diagnostics += self._fail("abort", e).diagnostics
         c.undo_diags = self.diagnostics[before:]
@@ -509,13 +542,18 @@ class Participant:
             c.drain_reply.resolve(Ok(Drained(c.id, dict(c.drain_outcomes))))
             c.drain_reply = None
 
+    def _ready(self, c: _Change) -> Paused:
+        if not c.actions.collective:
+            return Paused(c.id, self.host.epoch)
+        return Paused(c.id, self.host.epoch, self.host.spec.incarnation, execution_key(c.identity, c.actions))
+
     def on_pause(self, env: Envelope, msg: Pause) -> Result[msgspec.Struct] | Deferred:
         c = self._current(msg.change_id)
         if isinstance(c, Failed):
             return c
         if c.phase in ("paused", "executed", "committed"):
-            return Ok(Paused(c.id, self.host.epoch))
-        if c.phase == "undone":
+            return Ok(self._ready(c))
+        if c.phase in ("undone", "fenced"):
             return self._fail("pause", "change was already undone; waiting for Abort")
         if c.phase == "preparing":
             return self._fail("pause", "not prepared yet")
@@ -544,7 +582,7 @@ class Participant:
         self.host.paused = True
         c.phase = "paused"
         if c.pause_reply is not None:
-            c.pause_reply.resolve(Ok(Paused(c.id, self.host.epoch)))
+            c.pause_reply.resolve(Ok(self._ready(c)))
             c.pause_reply = None
 
     def _reached(self, after: int | None) -> bool:
@@ -565,10 +603,14 @@ class Participant:
         if c.phase != "paused":
             return fail(COMPONENT, "execute", f"not paused (phase {c.phase})", code="change.not_paused")
         a = c.actions
+        if a.collective:
+            if msg.ready != self._ready(c):
+                return self._fail("execute", "no matching group readiness receipt")
+            c.crossed = True
         try:
             plan = self._reload_plan(c)
             # the way back is taken before the new config takes effect, so it holds the old values
-            reverse = self._reverse(plan) if plan is not None else None
+            reverse = self._reverse(plan) if plan is not None and not c.crossed else None
             if c.config_now:
                 c.undo.old_config = {k: self.rt.config.entries()[k].value for k in c.config_now}
             if plan is None:
@@ -579,7 +621,7 @@ class Participant:
                 # old values; the units it did not rebuild hear about them only once it succeeded
                 self.rt.config.discard_staged()
                 c.undo.candidate_root = plan.new_code_root or c.undo.candidate_root
-                r = self.rt.reload(plan, values=c.config_now)
+                r = self.rt.reload(plan, values=c.config_now, collective=c.crossed)
                 if isinstance(r, Failed):
                     raise _Failed(r)
                 c.report = r.value
@@ -595,6 +637,9 @@ class Participant:
             for ua in a.actions:
                 self._handler(ua).execute(ua.args)
         except Exception as e:  # noqa: BLE001
+            if c.crossed:
+                c.phase = "fenced"
+                return e.failed if isinstance(e, _Failed) else self._fail("execute", e)
             self._undo(c)  # Abort acknowledges the undo, or reports that recovery is required
             if isinstance(e, _Failed):
                 # reload() can fail to restore its old instances before returning Failed.
@@ -650,28 +695,27 @@ class Participant:
             return Ok(Committed(c.id, c.identity))
         if c.phase != "executed":
             return fail(COMPONENT, "commit", f"not executed (phase {c.phase})", code="change.not_executed")
-        return Ok(self._commit(c))
+        return self._commit(c)
 
-    def _commit(self, c: _Change) -> Committed:
-        for ua in c.actions.actions:
-            try:
+    def _commit(self, c: _Change) -> Result[Committed]:
+        # The decision is durable. A failing hook must never acknowledge or serve this epoch.
+        try:
+            for ua in c.actions.actions:
                 self._handler(ua).commit()
-            except Exception as e:  # noqa: BLE001 - commit cannot fail any more; report it
-                self.diagnostics.append(diag(COMPONENT, "commit", f"{ua.unit}.{ua.action}: {e}",
-                                             code="change.commit_hook_failed"))
-        for ua in c.draining_actions:  # the instance serving now: a reloaded unit's new one
-            try:
+            for ua in c.draining_actions:
                 handler = self._serving_handler(ua)
                 if handler is not None:
                     handler.commit()
-            except Exception as e:  # noqa: BLE001 - commit cannot fail any more; report it
-                self.diagnostics.append(diag(COMPONENT, "commit", f"{ua.unit}.{ua.action}: {e}",
-                                             code="change.commit_hook_failed"))
+        except Exception as exc:
+            c.phase = "fenced"
+            error = diag(COMPONENT, "commit", str(exc), code="change.commit_hook_failed")
+            self.diagnostics.append(error)
+            return Failed([error])
         c.draining_actions.clear()
         self.host.identity = c.identity
         c.phase = "committed"
         c.renew()
-        return Committed(c.id, c.identity)
+        return Ok(Committed(c.id, c.identity))
 
     def on_resume(self, env: Envelope, msg: Resume) -> Result[msgspec.Struct]:
         done = self.finished.get(msg.change_id)
@@ -701,6 +745,8 @@ class Participant:
             return Ok(reply)
         if c.phase == "committed":
             return fail(COMPONENT, "abort", "committed decision cannot be rolled back", code="change.already_committed")
+        if c.crossed:
+            return self._fail("abort", "collective epoch revoked: replace this group")
         self._rollback(c)
         return self._resume(c, rolled_back=True)
 
@@ -713,6 +759,13 @@ class Participant:
     def _resume(self, c: _Change, *, rolled_back: bool) -> Result[Resumed]:
         if c.undo_diags:
             return Failed(list(c.undo_diags))
+        if not rolled_back:  # Resume follows the durable decision and every Commit acknowledgement.
+            try:
+                self.rt.resources.finish(c.id)
+            except Exception as exc:
+                c.undo_diags = self._fail("release", exc).diagnostics
+                return Failed(c.undo_diags)
+            self.rt.reclaim_memory()
         self.host.paused = False
         self.change = None
         reply = Resumed(c.id, self.host.identity, rolled_back, self._snapshots(), self.host.unit_briefs())
@@ -758,7 +811,7 @@ class Participant:
 
     def _lease_expired(self, c: _Change) -> None:
         silent = f"heard nothing from the coordinator of change {c.id} for {c.timeout_s}s"
-        if c.phase == "committed":
+        if c.phase in ("committed", "fenced"):
             c.renew()
             self._note("timeout", f"{silent}; waiting for Resume", "change.in_doubt")
             return
@@ -771,10 +824,11 @@ class Participant:
             self._note("timeout", f"{silent}; the coordinator answered 'pending'; waiting", "change.decision_pending",
                        severity="info")
         elif answer == "commit" and c.phase == "executed":
-            self._commit(c)
+            if isinstance(self._commit(c), Failed):
+                return
             self._note("timeout", f"{silent}; the coordinator answered 'commit'; committed",
                        "change.committed_on_query")
-        elif c.phase == "executed" and answer != "abort":
+        elif c.crossed or (c.phase == "executed" and answer != "abort"):
             c.renew()
             self._note("timeout", f"{silent}; decision unresolved; remaining paused", "change.in_doubt")
         elif answer is None:
@@ -824,3 +878,48 @@ class _Failed(Exception):
     def __init__(self, failed: Failed) -> None:
         super().__init__(str(failed))
         self.failed = failed
+
+
+def _forward_build_log(log: IO[bytes], offset: int, *, max_bytes: int | None = None) -> int:
+    """Mirror new bytes from a build subprocess log to ``sys.stderr`` without moving the fd offset."""
+    fd = log.fileno()
+    remaining = max_bytes
+    while remaining is None or remaining > 0:
+        read_n = 65536 if remaining is None else min(65536, remaining)
+        chunk = os.pread(fd, read_n, offset)
+        if not chunk:
+            return offset
+        offset += len(chunk)
+        if remaining is not None:
+            remaining -= len(chunk)
+        try:
+            sys.stderr.flush()
+            buf = getattr(sys.stderr, "buffer", None)
+            if buf is not None:
+                buf.write(chunk)
+                buf.flush()
+            else:
+                sys.stderr.write(chunk.decode("utf-8", errors="replace"))
+                sys.stderr.flush()
+        except OSError:
+            pass
+    return offset
+
+
+def _tail_build_log(log: IO[bytes], *, max_bytes: int = 4096, max_lines: int = 40) -> str:
+    """Return a bounded UTF-8 tail of a build subprocess log for ``change.build_failed``."""
+    fd = log.fileno()
+    size = os.fstat(fd).st_size
+    if size <= 0:
+        return ""
+    start = max(0, size - max_bytes)
+    raw = os.pread(fd, size - start, start)
+    text = raw.decode("utf-8", errors="replace")
+    if start > 0:
+        _, sep, rest = text.partition("\n")
+        if sep and rest.strip():
+            text = rest
+    lines = text.strip().splitlines()
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:]
+    return "\n".join(lines).strip()

@@ -46,16 +46,18 @@ from core.change.protocol import (
     QueryDecision,
     Resume,
     Resumed,
+    execution_key,
 )
 from core.change.queue import ChangeQueue, Queued
 from core.change.state import IdentityFn, IdentityManifest, apply_changeset, identity_of
 from core.change.types import EMPTY, ActionPlan, ChangeResult, ChangeSet, ChangeStatus, ProcActions
-from core.common.ids import HostId, Identity, ProcId
+from core.common.ids import HostId, Identity, ProcId, UnitId
 from core.common.messages import Envelope
 from core.common.result import Diagnostic, Failed, Ok, Result, diag, fail
-from core.supervisor.supervisor import ProcStatus, Supervisor
+from core.supervisor.protocol import ProcStatusReport, Status
+from core.supervisor.supervisor import Loss, ProcStatus, Supervisor
 from core.supervisor.topology import Topology
-from unit.runtime.types import ReloadReport
+from unit.runtime.types import InstanceState, ReloadReport
 
 COMPONENT = "change"
 
@@ -141,7 +143,13 @@ class _Run:
     drain_outcomes: dict[str, int] = field(default_factory=dict[str, int])
     executing: bool = False
     """``Execute`` went out: a participant may still be in it, or undo a reload, when ``Abort`` comes."""
+    ready: dict[ProcId, Paused] = field(default_factory=dict[ProcId, Paused])
+    lost: asyncio.Event = field(default_factory=asyncio.Event)
     _t: float = field(default_factory=time.monotonic)
+
+    @property
+    def grouped(self) -> bool:
+        return any(pa.collective for pa in self.plan.procs) or any(s.collective for s in self.plan.spawn)
 
     def lap(self, phase: str) -> None:
         now = time.monotonic()
@@ -176,11 +184,23 @@ class Coordinator:
         self.faults = Faults()
         """Fault points for tests (``core.change.faults.POINTS``)."""
         self.busy = False
+        self.fatal = asyncio.Event()
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._running: _Run | None = None
         self._background: set[asyncio.Task[Any]] = set()
         self.on_result: list[Callable[[ChangeResult], None]] = []
+
+    def process_loss(self, loss: Loss) -> None:
+        run = self._running
+        self.log.event(run.id if run else None, loss.kind, msgspec.to_builtins(loss))
+        print(f"core.change: {loss.kind} on {loss.host}: {loss.reason}", flush=True)
+        if run is not None and run.grouped:
+            run.lost.set()
+            return
+        self.recovery_required = True
+        self.fatal.set()
+        self._spawn(self.sup.terminate_all())
 
     # ------------------------------------------------------------ queue
 
@@ -225,7 +245,10 @@ class Coordinator:
         if not fut.done():
             fut.set_result(result)  # type: ignore[union-attr]
         for cb in self.on_result:
-            cb(result)
+            try:
+                cb(result)
+            except Exception as e:  # noqa: BLE001 - an observer must not kill the change worker
+                self.log.event(None, "observer_failed", {"error": f"{type(e).__name__}: {e}"})
 
     async def submit(self, cs: ChangeSet, *, dry_run: bool = False) -> ChangeResult:
         return await self.enqueue(cs, dry_run=dry_run)
@@ -302,14 +325,13 @@ class Coordinator:
 
     async def _keepalive(self, run: _Run) -> None:
         """Renew every participant's lease, also through long phases such as restarts."""
-        procs = [pa.proc for pa in run.plan.participants()]
         interval = self.tun.keepalive_interval_s
         while True:
             await asyncio.sleep(interval)
             if self.faults.silent(run.id) or self.faults.quiet:
                 continue
-            for p in procs:
-                self._spawn(self._call(p, KeepAlive(run.id), timeout=interval))
+            for pa in list(run.asked):
+                self._spawn(self._call(pa.proc, KeepAlive(run.id), timeout=interval))
 
     def _vanish(self, run: _Run, phase: str) -> ChangeResult:
         self.faults.silence(run.id)
@@ -364,6 +386,9 @@ class Coordinator:
                            code="change.plan_crashed")
         if isinstance(planned, Failed):
             return self._done(cid, self._result("failed", cid, cs, None, None, planned.diagnostics))
+        if self.fatal.is_set():
+            return self._done(cid, self._result("failed", cid, cs, None, None, [diag(
+                COMPONENT, "plan", "process lost during analysis", code="change.recovery_required")]))
         plan = planned.value
         notes = [*checked.diagnostics, *planned.diagnostics]  # warnings found on the way
         try:
@@ -389,6 +414,9 @@ class Coordinator:
             return await self._transact(run, old, new_manifest)
         except Exception:
             self.recovery_required = True  # unexpected inside the transaction: participants may hold part of it
+            if run.grouped:
+                await self.sup.terminate_all()
+                self.fatal.set()
             raise
         finally:
             keepalive.cancel()
@@ -431,6 +459,28 @@ class Coordinator:
 
     async def _gather(self, calls: list[tuple[ProcId, Awaitable[Result[msgspec.Struct]]]]
                       ) -> dict[ProcId, msgspec.Struct]:
+        run = self._running
+        if run is not None and run.grouped:
+            pending = {asyncio.ensure_future(c): proc for proc, c in calls}
+            lost = asyncio.create_task(run.lost.wait())
+            replies: dict[ProcId, msgspec.Struct] = {}
+            try:
+                while pending:
+                    await asyncio.wait([lost, *pending], return_when=asyncio.FIRST_COMPLETED)
+                    if run.lost.is_set():
+                        raise _Abort([diag(COMPONENT, "group", "participant lost", code="change.group_lost")])
+                    for task in list(pending):
+                        if task.done():
+                            answer = task.result()
+                            if isinstance(answer, Failed):
+                                raise _Abort(answer.diagnostics)
+                            replies[pending.pop(task)] = answer.value
+                return replies
+            finally:
+                lost.cancel()
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(lost, *pending, return_exceptions=True)
         results = await asyncio.gather(*(c for _, c in calls))
         errors = [d for r in results if isinstance(r, Failed) for d in r.diagnostics]
         if errors:
@@ -443,6 +493,60 @@ class Coordinator:
 
     # ---------------------------------------------------------------- phases
 
+    def _participant_build_steps(self, pa: ProcActions) -> list[tuple[UnitId, str]]:
+        """Units whose ``[unit] build`` step ``pa`` will execute during prepare."""
+        rec = self.sup.procs.get(pa.proc)
+        has_units = bool(rec.units) if rec is not None else False
+        specs = [
+            *(pa.reload.units_to_reload if pa.reload else []),
+            *(pa.reload.units_to_add if pa.reload else []),
+            *(pa.stage if has_units else []),
+        ]
+        return list(dict.fromkeys((s.id, s.manifest.unit.build) for s in specs if s.manifest.unit.build))
+
+    def _build_group_key(self, proc: ProcId) -> tuple[Any, ...]:
+        """Two participants share a build group iff they run on the same host with identical role,
+        platform, build-relevant environment, and target device architecture."""
+        rec = self.sup.procs.get(proc)
+        if rec is None or rec.checkin is None:
+            return (proc,)
+        spec = rec.spec
+        env_items = tuple(sorted((k, v) for k, v in spec.env.items() if k != "CUDA_VISIBLE_DEVICES"))
+        return (
+            proc.host,
+            proc.role,
+            spec.platform,
+            tuple(sorted(spec.platform_options.items())),
+            env_items,
+            rec.checkin.device_arch,
+        )
+
+    def _plan_prepare_waves(
+        self, participants: list[ProcActions],
+    ) -> tuple[list[tuple[ProcActions, list[UnitId]]], list[tuple[ProcActions, list[UnitId]]]]:
+        """Deduplicate identical ``[unit] build`` steps per build group.
+
+        Wave 1 includes all elected builders and participants without build steps. Wave 2 includes
+        peers whose build steps are completely covered by Wave 1 builders, so prebuilt artifacts are
+        already on disk before Wave 2 runs any staging or prepare actions.
+        """
+        claimed: set[tuple[tuple[Any, ...], UnitId, str]] = set()
+        wave1: list[tuple[ProcActions, list[UnitId]]] = []
+        wave2: list[tuple[ProcActions, list[UnitId]]] = []
+        for pa in participants:
+            steps = self._participant_build_steps(pa)
+            if not steps:
+                wave1.append((pa, []))
+                continue
+            group = self._build_group_key(pa.proc)
+            keys = [(group, uid, entry) for uid, entry in steps]
+            if all(k in claimed for k in keys):
+                wave2.append((pa, [uid for uid, _ in steps]))
+            else:
+                claimed.update(keys)
+                wave1.append((pa, []))
+        return wave1, wave2
+
     async def _prepare(self, run: _Run, manifest: IdentityManifest) -> None:
         hosts = sorted(self._hosts(run))
         mats = await asyncio.gather(*(self.sup.materialize(h, run.identity, manifest.files) for h in hosts))
@@ -450,22 +554,36 @@ class Coordinator:
         if errors:
             raise _Abort(errors)
         participants = run.plan.participants()
-        run.asked = list(participants)
-        calls = [self._call(pa.proc, Prepare(run.id, run.identity, pa, self.tun.coordinator_timeout_s),
-                            timeout=self.tun.prepare_timeout_s) for pa in participants]
-        if self.faults.take("vanish_during_prepare"):
+        wave1, wave2 = self._plan_prepare_waves(participants)
+        deadline = time.monotonic() + self.tun.prepare_timeout_s
+        if not wave1 and self.faults.take("vanish_during_prepare"):
             self.faults.silence(run.id)
-            await self.faults.send_then_vanish(calls)
+            await self.faults.send_then_vanish([])
             raise _Vanish("prepare")
-        results = await asyncio.gather(*calls)
-        for pa, r in zip(participants, results, strict=True):
-            if isinstance(r, Ok):
+        for idx, wave in enumerate((wave1, wave2)):
+            if not wave:
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                msg = ("prepare deadline expired before delegated peers prepared" if idx > 0
+                       else "prepare deadline expired")
+                raise _Abort([diag(COMPONENT, "prepare", msg, code="change.prepare_timeout")])
+            run.asked.extend(pa for pa, _ in wave)
+            calls = [self._call(pa.proc, Prepare(run.id, run.identity, pa, self.tun.coordinator_timeout_s,
+                                                 skip_builds=skip),
+                                timeout=remaining) for pa, skip in wave]
+            if idx == 0 and self.faults.take("vanish_during_prepare"):
+                self.faults.silence(run.id)
+                await self.faults.send_then_vanish(calls)
+                raise _Vanish("prepare")
+            replies = await self._gather([(pa.proc, call) for (pa, _), call in zip(wave, calls, strict=True)])
+            for pa, _ in wave:
+                reply = replies[pa.proc]
+                if not isinstance(reply, Prepared) or reply.change_id != run.id:
+                    raise _Abort([diag(COMPONENT, "prepare", "invalid preparation receipt",
+                                       code="change.bad_prepare")])
                 run.prepared.append(pa)
-                if isinstance(r.value, Prepared):
-                    run.diags += r.value.diagnostics
-        errors = [d for r in results if isinstance(r, Failed) for d in r.diagnostics]
-        if errors:
-            raise _Abort(errors)
+                run.diags += reply.diagnostics
         if run.plan.control is not None:
             if self.local is None:
                 raise _Abort([diag(COMPONENT, "prepare", "the plan changes the control plane, which has no "
@@ -493,12 +611,36 @@ class Coordinator:
         paused = await self._gather([(pa.proc, self._call(pa.proc, Pause(run.id, None))) for pa in leaders])
         epochs = [p.epoch for p in paused.values() if isinstance(p, Paused) and p.epoch is not None]
         after = max(epochs) if epochs else None
-        await self._gather([(pa.proc, self._call(pa.proc, Pause(run.id, after))) for pa in followers])
+        paused.update(await self._gather([(pa.proc, self._call(pa.proc, Pause(run.id, after))) for pa in followers]))
+        if any(pa.collective for pa in run.prepared):
+            self._check_ready(run, paused)
         run.lap("pause")
+
+    def _check_ready(self, run: _Run, paused: dict[ProcId, msgspec.Struct]) -> None:
+        topo = run.old_topology
+        assert topo is not None
+        roles = {a.proc.role for a in run.prepared if a.collective}
+        for role in sorted(roles):
+            members = [a for a in run.prepared if a.collective and a.proc.role == role]
+            keys: set[tuple[int | None, str]] = set()
+            for a in members:
+                receipt = paused.get(a.proc)
+                peer = self.sup.checkin_of(a.proc)
+                if (not isinstance(receipt, Paused) or receipt.change_id != run.id or peer is None
+                        or receipt.incarnation != peer.incarnation or receipt.key != execution_key(run.identity, a)):
+                    raise _Abort([diag(COMPONENT, "pause", "stale readiness receipt", subject=str(a.proc),
+                                       code="change.stale_ready")])
+                run.ready[a.proc] = receipt
+                keys.add((receipt.epoch, receipt.key))
+            if len(keys) != 1 or {a.proc.index for a in members} != set(range(topo.mesh.size)):
+                raise _Abort([diag(COMPONENT, "pause", "incomplete ranks or divergent epoch, actions or graph buckets",
+                                   subject=role, code="change.group_mismatch")])
+        self.log.event(run.id, "group_ready", {str(p): msgspec.to_builtins(r) for p, r in run.ready.items()})
 
     async def _execute(self, run: _Run, manifest: IdentityManifest) -> None:
         run.executing = True
-        executed = await self._gather([(pa.proc, self._call(pa.proc, Execute(run.id), timeout=self.tun.execute_timeout_s))
+        executed = await self._gather([(pa.proc, self._call(pa.proc, Execute(run.id, run.ready.get(pa.proc)),
+                                                            timeout=self.tun.execute_timeout_s))
                                        for pa in run.prepared])
         for proc, e in executed.items():
             if isinstance(e, Executed):
@@ -514,13 +656,17 @@ class Coordinator:
             run.stopped.append(proc)
         # The processes of one role start together, role after role: units of ranks that compute
         # together wait for each other while they load (a communication group's rendezvous).
-        restarts = [pa.restart for pa in run.plan.procs if pa.restart is not None]
+        # groupby only merges consecutive keys, so sort by role first: a plan ordered by host
+        # interleaves roles, and a fragmented role batch would deadlock its load rendezvous.
+        restarts = sorted([pa.restart for pa in run.plan.procs if pa.restart is not None],
+                          key=lambda plan: plan.proc.role)
         for _, plans in groupby(restarts, key=lambda plan: plan.proc.role):
             assert topo is not None
             together = list(plans)
             run.restarted += [plan.proc for plan in together]
             await self._started(self.sup.relaunch(plan, run.identity, topo, start_paused=True) for plan in together)
-        for _, plans in groupby(run.plan.spawn, key=lambda plan: plan.proc.role):
+        for _, plans in groupby(sorted(run.plan.spawn, key=lambda plan: plan.proc.role),
+                                key=lambda plan: plan.proc.role):
             assert topo is not None
             together = list(plans)
             run.spawned += [plan.proc for plan in together]
@@ -535,9 +681,16 @@ class Coordinator:
 
     @staticmethod
     async def _started(starts: Iterable[Awaitable[Result[None]]]) -> None:
-        failed = [d for r in await asyncio.gather(*starts) if isinstance(r, Failed) for d in r.diagnostics]
-        if failed:
-            raise _Abort(failed)
+        pending = [asyncio.ensure_future(start) for start in starts]
+        try:
+            for completed in asyncio.as_completed(pending):
+                r = await completed
+                if isinstance(r, Failed):
+                    raise _Abort(r.diagnostics)
+        finally:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def _confirm(self, run: _Run, procs: list[ProcId], *, resume: bool,
                        deadline: float) -> tuple[list[Diagnostic], dict[ProcId, Resumed]]:
@@ -563,7 +716,14 @@ class Coordinator:
             if time.monotonic() >= deadline:
                 break
             msg = Resume(run.id, run.identity) if resume else Commit(run.id)
-            results = await asyncio.gather(*(call(p, msg) for p in pending))
+            if run.grouped:
+                try:
+                    replies = await self._gather([(p, call(p, msg)) for p in pending])
+                except _Abort as exc:
+                    return exc.diags, resumed
+                results: list[Result[msgspec.Struct]] = [Ok(replies[p]) for p in pending]
+            else:
+                results = await asyncio.gather(*(call(p, msg) for p in pending))
             retry: list[ProcId] = []
             for p, r in zip(pending, results, strict=True):
                 ack = r.value if isinstance(r, Ok) else None
@@ -580,6 +740,14 @@ class Coordinator:
         return [diag(COMPONENT, phase,
                      f"{phase} not confirmed for committed identity {run.identity}; restart the engine",
                      subject=str(p), code="change.recovery_required") for p in pending], resumed
+
+    def _resume_order(self, run: _Run, procs: list[ProcId]) -> list[list[ProcId]]:
+        if not run.grouped:
+            return [procs]
+        topo = self.sup.topology
+        assert topo is not None
+        ranks = {r.name for r in topo.roles if r.per_rank}
+        return [[p for p in procs if (p.role in ranks) == group] for group in (True, False)]
 
     async def _commit(self, run: _Run) -> tuple[ChangeStatus, list[Diagnostic]]:
         self.recovery_required = True
@@ -599,12 +767,21 @@ class Coordinator:
                 self.sup.committed(pa.proc, run.identity, pa.plan_after)
             for proc in [*run.restarted, *run.spawned]:
                 self.sup.committed(proc, run.identity, None)
-            errors, resumed = await self._confirm(
-                run, [pa.proc for pa in run.prepared] + run.restarted + run.spawned, resume=True, deadline=deadline)
-            for proc, ack in resumed.items():
-                self.sup.uses_snapshots(proc, ack.snapshots)
-                self.sup.runs_units(proc, ack.units)
+            participants = [pa.proc for pa in run.prepared] + run.restarted + run.spawned
+            for wave in self._resume_order(run, participants):
+                errors, resumed = await self._confirm(run, wave, resume=True, deadline=deadline)
+                for proc, ack in resumed.items():
+                    self.sup.uses_snapshots(proc, ack.snapshots)
+                    self.sup.runs_units(proc, ack.units)
+                if errors:
+                    break
         run.lap("commit")
+        if errors and run.grouped:
+            self.log.event(run.id, "confirmation_failed", {"errors": msgspec.to_builtins(errors)})
+            recovery = await self._rebuild(run)
+            if not self.recovery_required:
+                return "committed", recovery
+            errors += recovery
         if errors:  # never infer that a lost process has stopped serving
             unconfirmed = sorted({d.subject for d in errors})
             return "failed", [*errors, diag(
@@ -614,6 +791,62 @@ class Coordinator:
         self.recovery_required = False
         return "committed", []
 
+    async def _rebuild(self, run: _Run) -> list[Diagnostic]:
+        """Fence the whole serving topology, including cached IPC endpoints. No worker-side undo."""
+        self.recovery_required = True
+        decision = self.log.decision(run.id)
+        assert decision is not None
+        target = run.identity if decision == "commit" else self.identity
+        self.log.event(run.id, "group_revoked", {"decision": decision, "target": target})
+        try:
+            errors = await self.sup.terminate_all()
+            if errors:
+                raise _Abort(errors)
+            for status in self.sup.status():
+                self.sup.forget(status.proc)
+            run.lost.clear()
+            snapshot = self.log.manifest(target)
+            if snapshot is None or snapshot.topology is None:
+                raise _Abort([diag(COMPONENT, "recovery", "no durable snapshot", code="change.no_snapshot")])
+            topo = self.sup.topology = snapshot.topology
+            plan = await self.planner.plan(PlanInput(ChangeSet(target, source="startup"), target,
+                                                     IdentityManifest(), snapshot, []))
+            if isinstance(plan, Failed):
+                raise _Abort(plan.diagnostics)
+            starts = plan.value.spawn
+            for host in topo.hosts:
+                materialized = await self.sup.materialize(host.id, target, snapshot.files)
+                if isinstance(materialized, Failed):
+                    raise _Abort(materialized.diagnostics)
+            await self._started(self.sup.launch(s, target, topo, start_paused=True) for s in starts)
+            reports = await self._gather([(s.proc, self._call(s.proc, Status())) for s in starts])
+            for spec in starts:
+                r = reports[spec.proc]
+                if (not isinstance(r, ProcStatusReport) or r.identity != target or not r.paused or r.epoch is not None
+                        or {u.unit for u in r.units if u.state == InstanceState.ACTIVE} != {s.id for s in spec.units}):
+                    raise _Abort([diag(COMPONENT, "recovery", "replacement failed readiness check",
+                                       subject=str(spec.proc), code="change.replacement_not_ready")])
+            # New processes have checked in from the same cold snapshot. Reopen ingress last.
+            for procs in self._resume_order(run, [s.proc for s in starts]):
+                replies = await self._gather([(p, self._call(p, Resume(run.id, target))) for p in procs])
+                for p, ack in replies.items():
+                    if (not isinstance(ack, Resumed) or ack.change_id != run.id or ack.rolled_back
+                            or ack.identity != target):
+                        raise _Abort([diag(COMPONENT, "recovery", "wrong restart receipt", subject=str(p),
+                                           code="change.replacement_not_ready")])
+                    self.sup.committed(p, target, None)
+            run.restarted = [s.proc for s in starts]
+            self.log.event(run.id, "group_restored", {"target": target, "pids": {
+                str(p): self.sup.local_pid(p) for p in run.restarted}})
+            self.recovery_required = False
+            return [diag(COMPONENT, "recovery", f"all processes rebuilt from {target} after {decision}",
+                         code="change.group_restored", severity="warning")]
+        except _Abort as exc:
+            cleanup = await self.sup.terminate_all()
+            self.fatal.set()
+            return [*exc.diags, *cleanup, diag(COMPONENT, "recovery", "replacement fenced",
+                                               code="change.recovery_required")]
+
     async def _abort(self, run: _Run) -> list[Diagnostic]:
         self.log.decide(run.id, "abort")  # before any Abort leaves
         out: list[Diagnostic] = []
@@ -622,6 +855,15 @@ class Coordinator:
             if any(d.severity == "error" for d in local):  # the old control-plane units are not all back
                 self.recovery_required = True
             out += local
+        if run.grouped and self.identity != EMPTY and (run.executing or run.lost.is_set()):
+            # No Abort RPC into a communicator which may already be stuck in a collective.
+            if self.recovery_required:
+                out += await self.sup.terminate_all()
+                self.fatal.set()
+            else:
+                out += await self._rebuild(run)
+            run.lap("abort")
+            return out
         if self.faults.take("skip_abort"):
             self.recovery_required = True
             out.append(diag(COMPONENT, "abort", "Abort not sent (injected)", code="change.injected_fault"))
@@ -662,6 +904,8 @@ class Coordinator:
                 code="change.restarted_after_abort", severity="info")]
         if run.plan.topology is not None:
             self.sup.topology = run.old_topology
+        if self.recovery_required and run.grouped and not any(d.component == "control" for d in out):
+            out += await self._rebuild(run)
         if self.recovery_required:
             out.append(diag(COMPONENT, "abort", "rollback or process stop is unconfirmed; restart the engine",
                             code="change.recovery_required"))

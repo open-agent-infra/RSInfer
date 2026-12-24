@@ -8,16 +8,86 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import cache
+from typing import Any
 
 import torch
 
 from platforms.base import DeviceInfo, PlatformInfo, StaleGraph
 from platforms.torch_eager import TorchEagerPlatform
+from platforms.torch_eager.build import extension
+
+_WEAK_REF_CPP = r"""
+#include <torch/extension.h>
+
+torch::Tensor weak_ref_tensor(const torch::Tensor& t) {
+    TORCH_CHECK(t.is_cuda(), "weak_ref_tensor requires a CUDA tensor");
+    return torch::from_blob(
+        t.data_ptr(),
+        t.sizes(),
+        t.strides(),
+        t.options()
+    );
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("weak_ref_tensor", &weak_ref_tensor);
+}
+"""
+
+
+@cache
+def _views() -> Any:
+    return extension("rsinfer_graph_views", (), generated={"view.cpp": _WEAK_REF_CPP})
+
+
+def weak_ref_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Non-owning output. The graph pool pins the address until the last graph closes."""
+    if tensor.is_cuda and tensor.numel():
+        return _views().weak_ref_tensor(tensor)
+    return tensor
+
+
+_descriptors: ContextVar[dict[int, object] | None] = ContextVar("graph_descriptors", default=None)
+_capture: ContextVar[dict[int, torch.Tensor] | None] = ContextVar("graph_workspaces", default=None)
+
+
+@contextmanager
+def capture_storage(owners: dict[int, torch.Tensor], descriptors: dict[int, object] | None = None) -> Generator[None]:
+    token = _capture.set(owners)
+    lease = _descriptors.set(descriptors)
+    try:
+        yield
+    finally:
+        _descriptors.reset(lease)
+        _capture.reset(token)
+
+
+def pin_storage(*buffers: torch.Tensor) -> None:
+    """A recorded address survives eager growth until the last graph using it is reset."""
+    owners = _capture.get()
+    if owners is not None:
+        for tensor in buffers:
+            owners[id(tensor)] = tensor
+
+
+def capturing() -> bool:
+    return _capture.get() is not None
+
+
+def pin_descriptor(descriptor: object, backing: torch.Tensor) -> None:
+    pin_storage(backing)
+    leases = _descriptors.get()
+    if leases is not None:
+        leases[id(descriptor)] = descriptor
 
 
 class CudaGraph:
-    def __init__(self, closed: Callable[[], None]) -> None:
-        self.raw = torch.cuda.CUDAGraph()
+    def __init__(self, closed: Callable[[], None], *, audit: bool) -> None:
+        self.owners: dict[int, torch.Tensor] = {}
+        self.descriptors: dict[int, object] = {}
+        self.raw = torch.cuda.CUDAGraph(keep_graph=audit)
         self.ready = False
         self._closed: Callable[[], None] | None = closed
 
@@ -34,6 +104,8 @@ class CudaGraph:
         if self._closed is not None:
             closed, self._closed = self._closed, None
             self.raw.reset()
+            self.descriptors.clear()
+            self.owners.clear()
             closed()
 
 
@@ -44,6 +116,7 @@ class Recorder:
     a recorder whose graphs are all closed starts a new one."""
 
     def __init__(self, stream: torch.cuda.Stream) -> None:
+        self.epoch: Any = None
         self.stream = stream
         self.pool = torch.cuda.graph_pool_handle()
         self.open = 0
@@ -67,15 +140,20 @@ class Recorder:
 
     @contextmanager
     def capture(self) -> Generator[CudaGraph]:
-        graph = CudaGraph(self._closed)
+        pool = self.pool if self.epoch is None else self.epoch.prepare()
+        graph = CudaGraph(self._closed, audit=self.epoch is not None)
         self.open += 1
         with self.warmup():
             try:
-                graph.raw.capture_begin(pool=self.pool)
+                graph.raw.capture_begin(pool=pool)
                 try:
-                    yield graph
+                    with capture_storage(graph.owners, graph.descriptors):
+                        yield graph
                 finally:
                     graph.raw.capture_end()
+                if self.epoch is not None:
+                    self.epoch.audit(graph.raw, graph.owners.values())
+                    graph.raw.instantiate()
                 graph.ready = True
             except BaseException:
                 graph.close()
@@ -88,7 +166,7 @@ class CudaGraphPlatform(TorchEagerPlatform):
         self.capture_stream = torch.cuda.Stream(device=0)
 
     def devices(self) -> list[DeviceInfo]:
-        return [DeviceInfo(d.index, d.name, d.total_bytes, [*d.capabilities, "cuda_graph"])
+        return [DeviceInfo(d.index, d.name, d.total_bytes, [*d.capabilities, "cuda_graph"], d.multiprocessors)
                 for d in super().devices()]
 
     def graph(self) -> Recorder:

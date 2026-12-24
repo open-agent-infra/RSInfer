@@ -19,6 +19,8 @@ unloads is still in use.
 
 from __future__ import annotations
 
+import faulthandler
+import os
 import signal
 import sys
 import time
@@ -86,6 +88,24 @@ class HostTunables(msgspec.Struct, frozen=True):
     idle_poll_s: float = 0.02
     """How long the host waits for control requests when there is no loop to run."""
     checkin_timeout_s: float = 10.0
+    native_limit: int = 256
+
+
+def place_launch_thread(rank: int, local_ranks: int, root: Path = Path("/sys/devices/system/cpu")) -> None:
+    """Keep every physical core eligible without running launch threads on SMT siblings."""
+    if local_ranks <= 1 or sys.platform != "linux":
+        return
+    try:
+        allowed = os.sched_getaffinity(0)
+        cores: dict[str, int] = {}
+        for cpu in sorted(allowed):
+            siblings = (root / f"cpu{cpu}/topology/thread_siblings_list").read_text().strip()
+            cores.setdefault(siblings, cpu)
+        if local_ranks <= len(cores) < len(allowed):
+            os.sched_setaffinity(0, list(cores.values()))
+            print(f"launch thread rank={rank} physical_cores={len(cores)}", file=sys.stderr, flush=True)
+    except OSError as error:
+        print(f"keeping inherited CPU affinity: {error}", file=sys.stderr, flush=True)
 
 
 def make_platform(spec: ProcSpec) -> Platform:
@@ -189,6 +209,7 @@ class ProcessHost:
         self.me = Endpoint(spec.proc, "rpc")
         self.platform = make_platform(spec)
         self.runtime = UnitRuntime(spec.proc, platform=self.platform)
+        self.runtime.resources.native_limit = self.tun.native_limit
         self.rpc = SyncRpcServer(self.zctx, self.registry, self.me, spec.bind_address)
         self.client = SyncRpcClient(self.zctx, self.registry, self.me)
         self.handlers: dict[type[msgspec.Struct], Handler] = {Status: self._status, Introspect: self._introspect}
@@ -222,9 +243,20 @@ class ProcessHost:
             plan = msgspec.structs.replace(plan, code_root=str(Path(__file__).resolve().parents[2]))
         loaded = self.runtime.load_process_plan(plan)
         self.diagnostics += loaded.diagnostics
+        place_launch_thread(self.spec.proc.index, self.spec.platform_options.get("local_ranks", 1))
         checked = self.check_in()
         self.checked_in = isinstance(checked, Ok)
         return checked
+
+    def _device_arch(self) -> str:
+        devices = self.runtime.platform.devices() if self.runtime.platform is not None else []
+        if not devices or "cuda" not in devices[0].capabilities:
+            return ""
+        sm = next((c[3:] for c in devices[0].capabilities
+                   if c.startswith("sm_") and len(c) >= 5 and c[3:].isdigit()), None)
+        if sm is None:
+            return f"cuda:invalid:{self.spec.proc}"
+        return f"cuda:{sm}:{devices[0].multiprocessors}"
 
     def check_in(self) -> Result[msgspec.Struct]:
         msg = CheckIn(
@@ -236,6 +268,7 @@ class ProcessHost:
             diagnostics=list(self.diagnostics),
             sys_path=list(sys.path),
             module_files=loaded_engine_files(),
+            device_arch=self._device_arch(),
         )
         return self.client.call(self.spec.control, msg, timeout=self.tun.checkin_timeout_s)
 
@@ -329,6 +362,8 @@ class ProcessHost:
             self.diagnostics.append(diag("host", "step", f"{type(e).__name__}: {e}",
                                          subject=str(self.spec.proc), code="host.step_failed"))
             traceback.print_exc()
+            if self.spec.plan.collective:
+                raise  # peers may be blocked inside the next collective
             time.sleep(self.tun.idle_poll_s)
             return
         if epoch is not None:
@@ -357,14 +392,21 @@ class ProcessHost:
 
 def main(argv: list[str]) -> int:
     spec = msgspec.msgpack.decode(Path(argv[1]).read_bytes(), type=ProcSpec)
+    faulthandler.enable(all_threads=True)
     host = ProcessHost(spec)
     signal.signal(signal.SIGTERM, host.request_stop)
-    r = host.start()
-    if isinstance(r, Failed):
-        print(f"check-in failed: {r}", file=sys.stderr)
-        host.shutdown()
-        return 3
-    return host.run()
+    with host.runtime.resources.bind():
+        r = host.start()
+        if isinstance(r, Failed):
+            print(f"check-in failed: {r}", file=sys.stderr)
+            host.shutdown()
+            return 3
+        try:
+            return host.run()
+        except Exception:
+            traceback.print_exc()
+            sys.stderr.flush()
+            os._exit(4)  # a communicator destructor may block indefinitely on a failed peer
 
 
 if __name__ == "__main__":

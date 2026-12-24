@@ -76,12 +76,13 @@ def test_failed_rollback_is_reported_and_blocks_following_changes(
         original = host.runtime.reload
         calls = 0
 
-        def reload(plan: ReloadPlan, *, values: dict[str, Any] | None = None) -> Result[ReloadReport]:
+        def reload(plan: ReloadPlan, *, values: dict[str, Any] | None = None, collective: bool = False,
+                   ) -> Result[ReloadReport]:
             nonlocal calls
             calls += 1
             if calls == 2:
                 return fail("audit", "reload", "reverse reload requires process restart", code="escalate.restart_process")
-            return original(plan, values=values)
+            return original(plan, values=values, collective=collective)
 
         monkeypatch.setattr(host.runtime, "reload", reload)
 

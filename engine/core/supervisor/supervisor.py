@@ -54,6 +54,8 @@ ProcState = Literal["DECLARED", "SPAWNING", "RUNNING", "STOPPING", "STOPPED", "L
 class SupervisorTunables(msgspec.Struct, frozen=True):
     heartbeat_timeout_s: float = 5.0
     """A node agent silent for this long means the whole machine is lost."""
+    startup_heartbeat_timeout_s: float = 30.0
+    """Grace timeout while any process on the host is still SPAWNING (cold start)."""
     checkin_timeout_s: float = 60.0
     rpc_timeout_s: float = 30.0
     stop_timeout_s: float = 10.0
@@ -84,6 +86,7 @@ class _Host:
     platform: PlatformInfo
     last_seen: float
     lost: bool = False
+    grace_until: float = 0.0
 
 
 @dataclass
@@ -158,7 +161,7 @@ class Supervisor:
             case CheckIn():
                 return self._check_in(msg)
             case FetchBlobs():
-                return self._fetch(msg)
+                return await asyncio.to_thread(self._fetch, msg)
             case Lookup():
                 return Ok(Found(self.endpoint(msg.proc, msg.channel)))
             case PublishEndpoint():
@@ -229,6 +232,8 @@ class Supervisor:
         rec.units = list(msg.units)
         rec.state = "RUNNING"
         rec.checked_in.set()
+        if (host := self.hosts.get(msg.proc.host)) is not None and not host.lost:
+            host.grace_until = max(host.grace_until, time.monotonic() + self.tun.heartbeat_timeout_s)
         return Ok(CheckedIn())
 
     def _fetch(self, msg: FetchBlobs) -> Result[msgspec.Struct]:
@@ -259,7 +264,17 @@ class Supervisor:
             await asyncio.sleep(self.tun.monitor_interval_s)
             now = time.monotonic()
             for h in self.hosts.values():
-                if h.lost or now - h.last_seen <= self.tun.heartbeat_timeout_s:
+                if h.lost or now < h.grace_until:
+                    continue
+                spawning = any(
+                    rec.state == "SPAWNING" for p, rec in self.procs.items() if p.host == h.id
+                )
+                timeout_s = (
+                    max(self.tun.heartbeat_timeout_s, self.tun.startup_heartbeat_timeout_s)
+                    if spawning
+                    else self.tun.heartbeat_timeout_s
+                )
+                if now - h.last_seen <= timeout_s:
                     continue
                 h.lost = True
                 procs = sorted(p for p, rec in self.procs.items()
@@ -375,10 +390,14 @@ class Supervisor:
         return await self.client.call(h.agent, Materialize(identity, files, keep), timeout=self.tun.rpc_timeout_s)
 
     async def spawn(self, desired: DesiredProc, spec: ProcSpec) -> Result[None]:
+        host = self.hosts.get(desired.proc.host)
+        if host is None:
+            return fail(COMPONENT, "spawn", "host is not registered", subject=str(desired.proc),
+                        code="supervisor.no_host")
         self._incarnation[desired.proc] = self._incarnation.get(desired.proc, 0) + 1
         spec = msgspec.structs.replace(spec, incarnation=self._incarnation[desired.proc])
         rec = self.procs[desired.proc] = _Proc(desired, spec, "SPAWNING", snapshots={spec.identity})
-        r = await self.client.call(self.hosts[desired.proc.host].agent, Spawn(spec), timeout=self.tun.rpc_timeout_s)
+        r = await self.client.call(host.agent, Spawn(spec), timeout=self.tun.rpc_timeout_s)
         if isinstance(r, Failed):
             rec.state = "LOST"
             return r
@@ -387,6 +406,8 @@ class Supervisor:
         try:
             await asyncio.wait_for(rec.checked_in.wait(), self.tun.checkin_timeout_s)
         except TimeoutError:
+            if rec.state == "SPAWNING":
+                rec.state = "LOST"
             return fail(COMPONENT, "spawn", "did not check in", subject=str(desired.proc), code="supervisor.no_check_in")
         if rec.state != "RUNNING" or rec.checkin is None:
             return fail(COMPONENT, "spawn", f"is {rec.state} (exit code {rec.exit_code})", subject=str(desired.proc),
@@ -484,7 +505,11 @@ class Supervisor:
         """Stop + spawn with the same spec. State units in these processes are lost."""
         errors: list[Diagnostic] = []
         for p in procs:
-            rec = self.procs[p]
+            rec = self.procs.get(p)
+            if rec is None:
+                errors.append(diag(COMPONENT, "restart", "process is not tracked", subject=str(p),
+                                   code="supervisor.no_proc"))
+                continue
             r = await self.stop(p)
             if isinstance(r, Failed):
                 errors += r.diagnostics
@@ -493,6 +518,15 @@ class Supervisor:
             if isinstance(r, Failed):
                 errors += r.diagnostics
         return Failed(errors) if errors else Ok(None)
+
+    async def terminate_all(self) -> list[Diagnostic]:
+        """Revoke routing before bypassing the worker RPC loops. Lost is not proof of exit."""
+        procs = [p for p, rec in self.procs.items() if rec.state != "STOPPED"]
+        for proc in procs:
+            if self.procs[proc].state != "LOST":
+                self.procs[proc].state = "STOPPING"
+        results = await asyncio.gather(*(self.stop(p, 0) for p in procs))
+        return [d for r in results if isinstance(r, Failed) for d in r.diagnostics]
 
     async def stop_all(self) -> None:
         await asyncio.gather(*(self.stop(p) for p in list(self.procs)))

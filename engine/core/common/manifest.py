@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import tomllib
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Literal
 
@@ -41,8 +42,7 @@ def is_service_name(name: str) -> bool:
 
 
 class UnitSection(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defaults=True):
-    """``[unit]``. Optional fields left at their defaults are not encoded: a spec without a build step
-    decodes where ``build`` is unknown."""
+    """The entry point and its optional ahead-of-reload build step."""
 
     id: UnitId
     kind: UnitKind
@@ -56,6 +56,9 @@ class UnitSection(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_
     process that already serves, the function runs from the change's code in a process of its own
     while the engine serves (the prepare phase), and the load at the pause finds it made
     (``core.change.participant``, change.md §4.6). Its exit status is the outcome."""
+
+    build_inputs: list[str] = []
+    """Package-relative paths and globs. The assembler projects them into the source snapshot."""
 
     @property
     def entry_module(self) -> str:
@@ -105,6 +108,8 @@ class Capabilities(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     e.g. ``drain`` (state-changes.md §5.1)."""
     graph_capturable: bool = False
     """Kernel solutions only: may be recorded into a graph."""
+    collective: bool = False
+    """This unit binds a group whose ranks must cross the execute barrier together."""
     captures_graph: bool = False
     """Plan units only: may call ``platform.graph()``."""
     native_extensions: list[str] = []
@@ -144,6 +149,11 @@ def check_manifest(m: UnitManifest) -> list[str]:
         problems.append(f"bad entry {m.unit.entry!r}; expected 'module:Class'")
     if m.unit.build and not _ENTRY_RE.fullmatch(m.unit.build):
         problems.append(f"bad build {m.unit.build!r}; expected 'module:function'")
+    for pattern in m.unit.build_inputs:
+        if (not pattern or Path(pattern).is_absolute() or ".." in Path(pattern).parts
+                or "\\" in pattern or "\0" in pattern or pattern == "."
+                or any("**" in part and part != "**" for part in Path(pattern).parts)):
+            problems.append(f"invalid package-relative build input {pattern!r}")
     if not m.unit.process:
         problems.append("unit.process is empty")
     for name in [*m.provides.services, *m.requires.services, *m.requires.optional]:
@@ -202,10 +212,52 @@ def parse_manifest(text: str, *, source: str = "<string>") -> Result[UnitManifes
 
 
 def load_manifest(path: Path) -> Result[UnitManifest]:
-    return parse_manifest(path.read_text(), source=str(path))
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as e:
+        return fail("manifest", "parse", str(e), subject=str(path), code="manifest.invalid")
+    return parse_manifest(text, source=str(path))
 
 
 MANIFEST_FILE = "unit.toml"
+
+
+def build_files(root: Path, directory: Path, unit: UnitSection) -> set[Path]:
+    """Resolve in the immutable snapshot. Loose units own their directory as a package."""
+    if not unit.build_inputs:
+        return set()
+    index = directory / "build.inputs"
+    if not index.is_file():
+        return {p for pattern in unit.build_inputs for p in directory.glob(pattern)
+                if p.is_file() and "__pycache__" not in p.parts}
+
+    lines = index.read_text().splitlines()
+    if len(lines) < 2:
+        raise ValueError("invalid build input index")
+    mount, assets, *owners = lines
+    if any(not x.strip() or Path(x).is_absolute() or ".." in Path(x).parts for x in (mount, assets, *owners)):
+        raise ValueError("invalid build input mount")
+    owned = tuple(root / name for name in owners)
+    files: set[Path] = set()
+    for pattern in unit.build_inputs:
+        # A package-wide wildcard can match both sides of the units mount.
+        paths = (root / assets).glob(pattern)
+        files.update(p for p in paths if p.is_file() and "__pycache__" not in p.parts)
+        parts = Path(pattern).parts
+        for segment in Path(mount).parts:
+            if parts and parts[0] == "**":
+                break
+            if not parts or not fnmatchcase(segment, parts[0]):
+                parts = ()
+                break
+            parts = parts[1:]
+        if not parts:
+            continue
+        for file in root.glob("/".join(parts)):
+            # Shared namespaces can contain units and loose sources from several packages.
+            if file.is_file() and "__pycache__" not in file.parts and any(file.is_relative_to(d) for d in owned):
+                files.add(file)
+    return files
 
 
 def discover(root: Path) -> tuple[list[UnitManifest], list[Diagnostic]]:

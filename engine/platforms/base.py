@@ -16,6 +16,7 @@ class DeviceInfo(msgspec.Struct, frozen=True):
     name: str
     total_bytes: int
     capabilities: list[str] = []
+    multiprocessors: int = 0
 
 
 class PlatformInfo(msgspec.Struct, frozen=True):
@@ -125,6 +126,9 @@ class Platform(Protocol):
     def stream(self, device: int) -> Stream: ...
     def synchronize(self, device: int) -> None:
         """Return once all work queued on ``device`` has finished (a worker's ``quiesce()``)."""
+        ...
+    def reclaim_memory(self) -> None:
+        """Return cached device allocations to the runtime after unloading units."""
         ...
     def graph(self) -> GraphRecorder: ...
     def info(self) -> PlatformInfo: ...

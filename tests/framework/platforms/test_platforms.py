@@ -3,6 +3,10 @@ how a process picks its platform."""
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+import sys
+
 import pytest
 import torch
 
@@ -14,7 +18,7 @@ from platforms.fake import FakePlatform
 from platforms.torch_eager import DTYPES, TorchEagerPlatform
 from tests.framework.support import PROC
 from unit.runtime import ProcessPlan
-from unit.runtime.host import make_platform
+from unit.runtime.host import make_platform, place_launch_thread
 
 MAKERS = {"fake": FakePlatform, "torch_eager": TorchEagerPlatform}
 
@@ -157,6 +161,27 @@ def test_views_of_a_grown_range_share_its_memory() -> None:
 def test_torch_eager_records_no_graphs() -> None:
     with pytest.raises(NotImplementedError, match="eagerly"):
         TorchEagerPlatform().graph()
+
+
+def test_launch_threads_see_one_allowed_sibling_per_core(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    allowed = {1, 3, 4, 7, 8, 9, 11, 15}
+    masks: list[list[int]] = []
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: allowed, raising=False)
+    monkeypatch.setattr(os, "sched_setaffinity", lambda _, cpus: masks.append(cpus), raising=False)
+    for cpu in allowed:
+        path = tmp_path / f"cpu{cpu}/topology/thread_siblings_list"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"{cpu % 8},{cpu % 8 + 8}\n")
+    for rank in range(3):
+        place_launch_thread(rank, 3, tmp_path)
+    assert masks == [[1, 3, 4, 7, 8]] * 3
+    place_launch_thread(0, 1, tmp_path)
+    place_launch_thread(0, 6, tmp_path)
+    place_launch_thread(0, 3, tmp_path / "unavailable")
+    allowed.difference_update({9, 11, 15})
+    place_launch_thread(0, 3, tmp_path)
+    assert len(masks) == 3
 
 
 def test_a_process_runs_on_the_platform_its_spec_names(monkeypatch: pytest.MonkeyPatch) -> None:

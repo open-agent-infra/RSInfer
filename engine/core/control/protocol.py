@@ -12,7 +12,7 @@ from typing import Any
 import msgspec
 
 from core.change.eventlog import ChangeRecord
-from core.change.types import ChangeMeta, ChangeResult, ChangeSet
+from core.change.types import ActionPlan, ChangeMeta, ChangeResult, ChangeSet
 from core.common.ids import Identity
 from core.common.result import Diagnostic
 from core.supervisor.protocol import ProcIntrospection, UnitBrief
@@ -86,6 +86,7 @@ class ApiCheck(msgspec.Struct, frozen=True):
 
 class ApiChecked(msgspec.Struct, frozen=True):
     candidate: Identity
+    plan: ActionPlan
     diagnostics: list[Diagnostic] = []
 
 

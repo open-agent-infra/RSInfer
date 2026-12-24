@@ -515,3 +515,49 @@ def test_a_waiting_unit_that_fails_does_not_fail_the_staging(world: World, snaps
     snap = rt.snapshot()
     assert snap.unit(good.id).staged and snap.unit(good.id).state is InstanceState.ACTIVE
     assert snap.unit(waiting.id).state is InstanceState.FAILED
+
+
+def test_reload_and_rollback_reclaim_platform_memory(world: World, snapshot: Snapshot) -> None:
+    """Unloading units during reload, rollback, discard_staged, and shutdown reclaims cached platform memory."""
+    from platforms.fake import FakePlatform
+
+    platform = FakePlatform()
+    rt = UnitRuntime(PROC, platform=platform)
+    rt.load_process_plan(
+        ProcessPlan(PROC, Identity("v1"), [world.catalog, world.policy, world.user, world.other], code_root=str(world.v1))
+    ).unwrap()
+    assert platform.reclaim_calls == 0
+
+    # Successful reload: once after purging old modules + once after resources.finish()
+    rt.reload(ReloadPlan(changed_modules=[f"{world.pkg}.helper"], new_code_root=str(world.v2))).unwrap()
+    assert platform.reclaim_calls == 2
+
+    # Failing reload where no new unit activates (fresh == []): forward unload + rollback + resources.finish()
+    before_fail = platform.reclaim_calls
+    broken = snapshot("v_bad", {f"{world.pkg}/helper.py": "VALUE = 1\n", f"{world.pkg}/policy.py": "raise RuntimeError('boom')\n"})
+    r = rt.reload(ReloadPlan(changed_modules=[f"{world.pkg}.policy"], new_code_root=str(broken)))
+    assert isinstance(r, Failed)
+    assert platform.reclaim_calls == before_fail + 3
+
+    # Partial-load rollback: policy activates (ACTIVE), then user fails -> rollback unloads policy and reclaims
+    before_partial = platform.reclaim_calls
+    partial = snapshot("v_partial", {
+        f"{world.pkg}/helper.py": "VALUE = 9\n",
+        f"{world.pkg}/policy.py": POLICY.format(pkg=world.pkg),
+        f"{world.pkg}/user.py": "class User:\n    def __init__(self, ctx, config):\n        ctx.use('pol@1')\n        raise RuntimeError('user boom')\n",
+    })
+    r2 = rt.reload(ReloadPlan(changed_modules=[f"{world.pkg}.helper", f"{world.pkg}.user"], new_code_root=str(partial)))
+    assert isinstance(r2, Failed)
+    assert platform.reclaim_calls == before_partial + 3
+
+    # Discarding a staged unit also reclaims memory
+    v3 = staged_world(world, snapshot)
+    good = spec(f"{world.pkg}.b_good", f"{world.pkg}.staged:Good", provides=["good@1"])
+    rt.stage_new_units([good], code_root=str(v3)).unwrap()
+    before_discard = platform.reclaim_calls
+    rt.discard_staged().unwrap()
+    assert platform.reclaim_calls == before_discard + 1
+
+    before_unload = platform.reclaim_calls
+    rt.unload_all().unwrap()
+    assert platform.reclaim_calls == before_unload + 1

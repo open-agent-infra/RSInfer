@@ -91,6 +91,11 @@ class ProcActions(msgspec.Struct, frozen=True):
     plan_after: ProcessPlan | None = None
     """What the process is once the change commits; the supervisor restarts it from this."""
 
+    @property
+    def collective(self) -> bool:
+        plan = self.restart or self.plan_after
+        return plan is not None and plan.collective
+
 
 class ActionPlan(msgspec.Struct, frozen=True):
     """The plan ``core.deps`` derives; ``--dry-run`` returns it, and it is what runs."""

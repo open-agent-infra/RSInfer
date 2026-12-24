@@ -12,7 +12,7 @@ from core.common.framework import FrameworkModules
 from core.common.ids import ProcId
 from core.common.result import Diagnostic, Failed, Ok, Result, diag
 from core.deps.planner import World, plan
-from core.sourcetree import Tree, read_tree
+from core.sourcetree import read_tree
 from core.supervisor.protocol import Introspect, ProcIntrospection
 
 
@@ -25,13 +25,6 @@ class Planner:
         self._framework = FrameworkModules.default()
 
     async def plan(self, inp: PlanInput) -> Result[ActionPlan]:
-        with ExitStack() as held:  # the trees are read lazily while planning, across the awaits below
-            new_tree = read_tree(held.enter_context(self._host.analysing(inp.new.files)))
-            base_tree = read_tree(held.enter_context(self._host.analysing(inp.base.files))) \
-                if inp.base.files else None
-            return await self._plan(inp, new_tree, base_tree)
-
-    async def _plan(self, inp: PlanInput, new_tree: Tree, base_tree: Tree | None) -> Result[ActionPlan]:
         running = [s.proc for s in inp.procs if s.state == "RUNNING"]
         replies = await asyncio.gather(*(self._sup.call(p, Introspect()) for p in running))
         intro: dict[ProcId, ProcIntrospection] = {}
@@ -44,9 +37,14 @@ class Planner:
                                     code="deps.introspection_failed", hint="retry, or restart that process"))
         if missing:
             return Failed(missing)
-        w = World(cs=inp.cs, base=inp.base, new=inp.new, base_tree=base_tree, new_tree=new_tree, running=intro,
-                  control=self._host.introspect_self(), framework=self._framework)
-        return plan(w)
+        return await asyncio.to_thread(self._plan, inp, intro, self._host.introspect_self())
+
+    def _plan(self, inp: PlanInput, intro: dict[ProcId, ProcIntrospection],
+              control: ProcIntrospection) -> Result[ActionPlan]:
+        with ExitStack() as held:
+            base_tree = read_tree(held.enter_context(self._host.analysing(inp.base.files))) if inp.base.files else None
+            new_tree = read_tree(held.enter_context(self._host.analysing(inp.new.files)))
+            return plan(World(inp.cs, inp.base, inp.new, base_tree, new_tree, intro, control, self._framework))
 
 
 class Unit:

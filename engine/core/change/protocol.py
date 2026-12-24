@@ -6,12 +6,13 @@ messages idempotently (ipc.md §4).
 
 from __future__ import annotations
 
+import hashlib
 from typing import Literal
 
 import msgspec
 
 from core.change.types import ProcActions
-from core.common.ids import Identity
+from core.common.ids import Identity, UnitId
 from core.common.result import Diagnostic
 from core.supervisor.protocol import UnitBrief
 from unit.runtime.types import ReloadReport
@@ -23,6 +24,8 @@ class Prepare(msgspec.Struct, frozen=True):
     """The candidate identity; its snapshot is already materialized on this host."""
     actions: ProcActions
     coordinator_timeout_s: float
+    skip_builds: list[UnitId] = []
+    """Units whose ``[unit] build`` step was already completed by a same-host peer in an earlier prepare wave."""
 
 
 class Prepared(msgspec.Struct, frozen=True):
@@ -49,13 +52,24 @@ class Pause(msgspec.Struct, frozen=True):
     """Stop once this epoch is done; ``None``: at the next safe point."""
 
 
+def execution_key(identity: Identity, actions: ProcActions) -> str:
+    """The same snapshot, reload and ordered actions, including the graph bucket configuration."""
+    config = actions.plan_after.config if actions.plan_after else actions.config
+    payload = msgspec.msgpack.Encoder(order="sorted").encode((identity, config, actions.reload, actions.actions))
+    return hashlib.sha256(payload).hexdigest()[:24]
+
+
 class Paused(msgspec.Struct, frozen=True):
     change_id: int
     epoch: int | None
+    incarnation: int = 0
+    key: str = ""
 
 
 class Execute(msgspec.Struct, frozen=True):
     change_id: int
+    ready: Paused | None = None
+    """For a collective, echo the exact local receipt only after validating all group members."""
 
 
 class Executed(msgspec.Struct, frozen=True):

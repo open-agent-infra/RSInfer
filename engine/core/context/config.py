@@ -159,8 +159,10 @@ class ConfigStore:
 
     def declare_manifest(self, manifest: UnitManifest, values: dict[str, Any] | None = None) -> Result[None]:
         diags: list[Diagnostic] = []
+        raw = values or {}
         for key, decl in manifest.config.items():
-            r = self.declare(key, manifest.id, decl, (values or {}).get(key, ...))
+            val = raw.get(key, ...)
+            r = self.declare(key, manifest.id, decl, val)
             if isinstance(r, Failed):
                 diags += r.diagnostics
         return Failed(diags) if diags else Ok(None)
@@ -212,7 +214,7 @@ class ConfigStore:
         except KeyError:
             raise UndeclaredConfigKey(f"config key {key!r} is not declared") from None
 
-    def _validate(self, values: dict[str, Any]) -> list[Diagnostic]:
+    def _validate(self, values: Mapping[str, Any]) -> list[Diagnostic]:
         diags: list[Diagnostic] = []
         for key, value in values.items():
             k = self._keys.get(key)
@@ -379,4 +381,4 @@ class ConfigView:
         return self._allowed
 
     def __contains__(self, key: object) -> bool:
-        return key in self._allowed
+        return isinstance(key, str) and key in self._allowed

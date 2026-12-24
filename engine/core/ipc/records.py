@@ -7,6 +7,7 @@ know; a missing required section is an error, extra sections are ignored.
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import msgspec
@@ -25,6 +26,22 @@ class OpenRecord(msgspec.Struct, frozen=True):
     """Section name (``"attn.metadata@1"``) -> msgpack-encoded section."""
     rank: int | None = None
     """Set for rank-indexed records (P3): one record per rank."""
+
+
+_OPEN_RECORD_DEC = msgspec.msgpack.Decoder(OpenRecord)
+_decoders: dict[type[Any], msgspec.msgpack.Decoder[Any]] = {OpenRecord: _OPEN_RECORD_DEC}
+_init = threading.Lock()
+
+
+def prewarm_decoder(schema: type[Any]) -> msgspec.msgpack.Decoder[Any]:
+    # msgspec lazily initializes recursive schemas. Never race the first construction.
+    decoder = _decoders.get(schema)
+    if decoder is None:
+        with _init:
+            decoder = _decoders.get(schema)
+            if decoder is None:
+                decoder = _decoders[schema] = msgspec.msgpack.Decoder(schema)
+    return decoder
 
 
 class RecordBuilder:
@@ -60,7 +77,7 @@ def read_sections(
                                    subject=f"epoch {record.epoch}", code="ipc.missing_section"))
             continue
         try:
-            out[name] = msgspec.msgpack.decode(raw, type=type_)
+            out[name] = prewarm_decoder(type_).decode(raw)
         except msgspec.DecodeError as e:
             errors.append(diag("ipc", "decode", f"section {name!r}: {e}", code="ipc.malformed"))
     return Failed(errors) if errors else Ok(out)
@@ -71,4 +88,4 @@ def encode_record(record: OpenRecord) -> bytes:
 
 
 def decode_record(data: bytes) -> OpenRecord:
-    return msgspec.msgpack.decode(data, type=OpenRecord)
+    return _OPEN_RECORD_DEC.decode(data)

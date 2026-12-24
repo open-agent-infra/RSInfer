@@ -36,7 +36,7 @@ _ADDRESS_STEP = 1 << 40
 """Each device owns a disjoint fake address space."""
 _ALIGN = 256
 
-_DTYPE_BYTES = {"u8": 1, "i8": 1, "bf16": 2, "f16": 2, "f32": 4, "i32": 4, "i64": 8, "f64": 8}
+_DTYPE_BYTES = {"u8": 1, "i8": 1, "fp8": 1, "fp8_e4m3": 1, "bf16": 2, "f16": 2, "f32": 4, "i32": 4, "i64": 8, "f64": 8}
 
 
 class FakeOOM(MemoryError):
@@ -204,6 +204,7 @@ class FakePlatform:
         self._streams = itertools.count()
         self._info = info or PlatformInfo("fake", {"driver": "0", "cuda": "0", "torch": "0"})
         self._capturing: FakeGraph | None = None
+        self.reclaim_calls: int = 0
         self.kernels: dict[str, FakeKernel] = {}
         """Per-kernel behaviour: ``sleep_s`` and ``fail`` (fault injection)."""
 
@@ -269,6 +270,9 @@ class FakePlatform:
 
     def synchronize(self, device: int) -> None:
         self._check_device(device)
+
+    def reclaim_memory(self) -> None:
+        self.reclaim_calls += 1
 
     def graph(self) -> FakeGraphRecorder:
         return FakeGraphRecorder(self)

@@ -8,14 +8,17 @@ shared-memory segment names, and reports heartbeats and exits.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ctypes
 import itertools
 import json
 import os
+import select
 import shutil
 import signal
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Mapping
@@ -52,10 +55,14 @@ from core.supervisor.protocol import (
 from platforms.base import PlatformInfo
 
 COMPONENT = "nodeagent"
+_EMPTY_BLOB_HASH = content_hash(b"")
 
 
 class AgentTunables(msgspec.Struct, frozen=True):
     heartbeat_interval_s: float = 1.0
+    log_max_bytes: int = 64 << 20
+    log_backups: int = 3
+    mirror_stderr: bool = True
     snapshot_retention: int = 5
     """Keep the identities in use plus this many most recent others."""
     rpc_timeout_s: float = 10.0
@@ -70,6 +77,42 @@ class _Proc:
     exit_code: int | None = None
     exited: asyncio.Event = field(default_factory=asyncio.Event)
     shm: list[str] = field(default_factory=list[str])
+
+
+def _drain_log(fd: int, rec: _Proc, tun: AgentTunables) -> None:
+    """A compiler or grandchild may inherit stdout. EOF has no bearing on process death."""
+    path = rec.run_dir / "log"
+    with os.fdopen(fd, "rb", buffering=0) as pipe:
+        while True:
+            if not select.select([pipe], [], [], 0.2)[0]:
+                if rec.exit_code is not None:
+                    return
+                continue
+            data = pipe.read(65536)
+            if not data:
+                return
+            try:
+                tail = memoryview(data)
+                while tail:
+                    size = path.stat().st_size if path.exists() else 0
+                    if tun.log_max_bytes > 0 and size >= tun.log_max_bytes:
+                        for i in range(tun.log_backups, 0, -1):
+                            source = path.with_suffix(f".{i - 1}") if i > 1 else path
+                            if source.exists():
+                                source.replace(path.with_suffix(f".{i}"))
+                        if not tun.log_backups:
+                            path.unlink()
+                        size = 0
+                    n = tun.log_max_bytes - size if tun.log_max_bytes > 0 else len(tail)
+                    with path.open("ab") as log:
+                        log.write(tail[:n])
+                    tail = tail[n:]
+            except OSError as exc:
+                with contextlib.suppress(OSError):
+                    os.write(2, f"nodeagent: {path}: {exc}\n".encode())
+            if tun.mirror_stderr:
+                with contextlib.suppress(OSError):
+                    os.write(2, data)
 
 
 def _die_with_parent() -> None:
@@ -116,10 +159,11 @@ class NodeAgent:
         self.procs: dict[ProcId, _Proc] = {}
         self._materialized: dict[Identity, float] = {}
         self._materializing: set[Identity] = set()
-        self._runs = itertools.count()
         self._shm = itertools.count()
         self._lifecycle: dict[ProcId, asyncio.Lock] = {}
         """Spawn and Stop of one ProcId run one at a time: a repeated request sees the first one's result."""
+        self._materialize_locks: dict[Identity, asyncio.Lock] = {}
+        """Concurrent Materialize RPCs for one Identity serialize so a second caller never races rename/rmtree."""
 
     # ------------------------------------------------------------ main
 
@@ -140,8 +184,11 @@ class NodeAgent:
                 beats = [ProcBeat(p, rec.spec.incarnation, "exited" if rec.exit_code is not None else "running",
                                   rec.exit_code)
                          for p, rec in sorted(self.procs.items())]
-                await self.client.call(self.supervisor, Heartbeat(self.host, beats),
-                                       timeout=self.tun.rpc_timeout_s)
+                reply = await self.client.call(self.supervisor, Heartbeat(self.host, beats),
+                                               timeout=self.tun.rpc_timeout_s)
+                if isinstance(reply, Failed):
+                    print(f"nodeagent: control lease lost: {reply}", file=sys.stderr, flush=True)
+                    return 3
         finally:
             serving.cancel()
             for rec in self.procs.values():
@@ -169,17 +216,26 @@ class NodeAgent:
         return self.snapshot_root / identity
 
     async def materialize(self, msg: Materialize) -> Result[msgspec.Struct]:
-        target = self.snapshot_dir(msg.identity)
-        if target.is_dir():
-            self._materialized[msg.identity] = time.time()
-            return Ok(Materialized(msg.identity, str(target), 0, len(msg.files)))
-        self._materializing.add(msg.identity)
-        try:
-            return await self._materialize(msg, target)
-        finally:
-            self._materializing.discard(msg.identity)
+        lock = self._materialize_locks.setdefault(msg.identity, asyncio.Lock())
+        async with lock:
+            target = self.snapshot_dir(msg.identity)
+            if target.is_dir():
+                self._materialized[msg.identity] = time.time()
+                return Ok(Materialized(msg.identity, str(target), 0, len(msg.files)))
+            self._materializing.add(msg.identity)
+            try:
+                return await self._materialize(msg, target)
+            finally:
+                self._materializing.discard(msg.identity)
 
     async def _materialize(self, msg: Materialize, target: Path) -> Result[msgspec.Struct]:
+        for h in set(msg.files.values()):
+            if h != _EMPTY_BLOB_HASH:
+                try:
+                    if self.cache._path(h).stat().st_size == 0:
+                        self.cache.delete(h)
+                except (FileNotFoundError, ValueError):
+                    pass
         missing = self.cache.missing(msg.files.values())
         if missing:
             r = await self.client.call(self.supervisor, FetchBlobs(missing), timeout=self.tun.rpc_timeout_s)
@@ -194,8 +250,21 @@ class NodeAgent:
                 if content_hash(data) != h:
                     return fail(COMPONENT, "materialize", f"blob {h[:12]} does not match its hash",
                                 subject=msg.identity, code="agent.blob_corrupt")
-                self.cache.put(data)
+            await asyncio.to_thread(self._store, got.blobs)
+        result = await asyncio.to_thread(self._publish, msg, target)
+        if isinstance(result, Failed):
+            return result
+        self._materialized[msg.identity] = time.time()
+        self._prune(msg.keep)
+        return Ok(Materialized(msg.identity, str(target), len(missing), len(msg.files) - len(missing)))
+
+    def _store(self, blobs: dict[str, bytes]) -> None:
+        for data in blobs.values():
+            self.cache.put(data)
+
+    def _publish(self, msg: Materialize, target: Path) -> Result[None]:
         tmp = Path(tempfile.mkdtemp(prefix=f".tmp-{msg.identity}-", dir=self.snapshot_root))
+        renamed = False
         try:
             for rel, h in sorted(msg.files.items()):
                 if rel.startswith("/") or ".." in Path(rel).parts:
@@ -204,6 +273,8 @@ class NodeAgent:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 data = self.cache.get(h)
                 if data is None or content_hash(data) != h:
+                    if data is not None:
+                        self.cache.delete(h)
                     raise ValueError(f"cached blob {h[:12]} for {rel} is missing or corrupt")
                 dest.write_bytes(data)
             (tmp / "manifest.json").write_text(json.dumps(msg.files, indent=1, sort_keys=True))
@@ -212,15 +283,16 @@ class NodeAgent:
                     raise ValueError(f"{rel} does not match its hash after writing")
             for d in sorted({p for p in tmp.rglob("*") if p.is_dir()}, reverse=True):
                 d.chmod(0o555)
-            tmp.chmod(0o555)
             os.rename(tmp, target)
+            renamed = True
+            target.chmod(0o555)
         except Exception as e:  # noqa: BLE001 - never leave a half-built snapshot
             _rmtree(tmp)
+            if renamed:
+                _rmtree(target)
             return fail(COMPONENT, "materialize", f"{type(e).__name__}: {e}", subject=msg.identity,
                         code="agent.materialize_failed")
-        self._materialized[msg.identity] = time.time()
-        self._prune(msg.keep)
-        return Ok(Materialized(msg.identity, str(target), len(missing), len(msg.files) - len(missing)))
+        return Ok(None)
 
     def _prune(self, keep_also: list[Identity]) -> None:
         """Keep the snapshots processes started from, those the supervisor says they still
@@ -231,6 +303,9 @@ class NodeAgent:
         for _, identity in others[: max(0, len(others) - self.tun.snapshot_retention)]:
             _rmtree(self.snapshot_dir(identity))
             del self._materialized[identity]
+            lock = self._materialize_locks.get(identity)
+            if lock is not None and not lock.locked():
+                del self._materialize_locks[identity]
 
     # ----------------------------------------------------------- processes
 
@@ -252,19 +327,25 @@ class NodeAgent:
         if not snapshot.is_dir():
             return fail(COMPONENT, "spawn", f"identity {spec.identity} is not materialized",
                         subject=str(spec.proc), code="agent.not_materialized")
-        run_dir = self.run_root / f"{spec.proc.role}-{spec.proc.index}-{next(self._runs)}"
-        run_dir.mkdir(parents=True)
+        self.run_root.mkdir(parents=True, exist_ok=True)
+        run_dir = Path(tempfile.mkdtemp(prefix=f"{spec.proc.role}-{spec.proc.index}-", dir=self.run_root))
         spec_path = run_dir / "spec.msgpack"
         spec_path.write_bytes(msgspec.msgpack.encode(spec))
-        log = open(run_dir / "log", "wb")  # noqa: SIM115 - owned by the child
-        process = await asyncio.create_subprocess_exec(
-            self.python, "-P", "-s", "-m", "unit.runtime.host", str(spec_path),
-            cwd=run_dir, env=child_env(os.environ, spec, snapshot / "engine"),
-            stdin=asyncio.subprocess.DEVNULL, stdout=log, stderr=log,
-            preexec_fn=_die_with_parent,
-        )
-        log.close()
+        read_fd, write_fd = os.pipe()
+        try:
+            process = await asyncio.create_subprocess_exec(
+                self.python, "-P", "-s", "-m", "unit.runtime.host", str(spec_path),
+                cwd=run_dir, env=child_env(os.environ, spec, snapshot / "engine"),
+                stdin=asyncio.subprocess.DEVNULL, stdout=write_fd, stderr=write_fd,
+                preexec_fn=_die_with_parent,
+            )
+        except BaseException:
+            os.close(read_fd)
+            raise
+        finally:
+            os.close(write_fd)
         rec = self.procs[spec.proc] = _Proc(spec, process, run_dir)
+        threading.Thread(target=_drain_log, args=(read_fd, rec, self.tun), daemon=True).start()
         asyncio.create_task(self._watch(rec))
         return Ok(Spawned(spec.proc, process.pid))
 
@@ -288,12 +369,14 @@ class NodeAgent:
         killed = False
         if rec.exit_code is None:
             rec.stopping = True
-            rec.process.send_signal(signal.SIGTERM)
-            try:
-                await asyncio.wait_for(rec.exited.wait(), timeout_s)
-            except TimeoutError:
-                rec.process.kill()
-                killed = True
+            if timeout_s > 0:
+                with contextlib.suppress(ProcessLookupError, TimeoutError):
+                    rec.process.send_signal(signal.SIGTERM)
+                    await asyncio.wait_for(rec.exited.wait(), timeout_s)
+            if not rec.exited.is_set():
+                with contextlib.suppress(ProcessLookupError):
+                    rec.process.kill()
+                    killed = True
                 await rec.exited.wait()
         assert rec.exit_code is not None
         return Ok(Stopped(proc, rec.exit_code, killed))

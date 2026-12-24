@@ -7,8 +7,11 @@ private to the leasing instance. Leases return to the pool when the unit unloads
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Hashable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import IntEnum
 from typing import Any
 
 from core.common.ids import InstanceId
@@ -21,11 +24,90 @@ class _StreamLease:
     holders: set[InstanceId] = field(default_factory=set[InstanceId])
 
 
+class ResourceKind(IntEnum):
+    BACKING = 0
+    HANDLE = 1
+    DESCRIPTOR = 2
+    GRAPH = 3
+
+
+@dataclass
+class _Lease:
+    value: Any
+    close: Callable[[], None]
+    owner: InstanceId | None
+    kind: ResourceKind
+
+
+_active = ContextVar["Resources | None"]("active_resources", default=None)
+
+
+def native_handle[T](key: str, load: Callable[[], T]) -> T:
+    """Native code can outlive Python modules. Keep one handle per build key for the process."""
+    table = _active.get()
+    if table is None:  # isolated compiler
+        return load()
+    if key not in table.native:
+        if len(table.native) >= table.native_limit:
+            raise RuntimeError("native library budget reached: restart the process")
+        table.native[key] = load()
+    return table.native[key]
+
+
 class Resources:
     def __init__(self, platform: Platform | None) -> None:
         self._platform = platform
         self._streams: dict[tuple[str, int], _StreamLease] = {}
         self._buffers: dict[tuple[InstanceId, str], Any] = {}
+        self._leases: dict[tuple[str, str, Hashable], _Lease] = {}
+        self.pending: int | None = None
+        self.native: dict[str, Any] = {}
+        self.native_limit = 256
+
+    @contextmanager
+    def bind(self) -> Generator[None]:
+        token = _active.set(self)
+        try:
+            yield
+        finally:
+            _active.reset(token)
+
+    def begin(self, transaction: int) -> None:
+        if self.pending is not None:
+            raise RuntimeError(f"resource transaction {self.pending} still open")
+        self.pending = transaction
+
+    def finish(self, transaction: int) -> None:
+        """After commit or reverse reload, only the winning instances still hold claims."""
+        if transaction != self.pending:
+            raise RuntimeError(f"expected resource transaction {self.pending}, got {transaction}")
+        retired = [(k, v) for k, v in reversed(self._leases.items()) if v.owner is None]
+        for key, lease in sorted(retired, key=lambda item: item[1].kind, reverse=True):
+            lease.close()  # stop on deregistration failure: keep the backing and fence this host
+            del self._leases[key]
+        self.pending = None
+
+    def retain[T](self, owner: InstanceId, name: str, layout: Hashable, factory: Callable[[], T],
+                  close: Callable[[T], None], kind: ResourceKind) -> tuple[T, Callable[[], None] | None]:
+        key = (owner.unit, name, layout)
+        lease = self._leases.get(key)
+        if lease is None:
+            value = factory()
+            lease = self._leases[key] = _Lease(value, lambda: close(value), owner, kind)
+        elif lease.owner == owner:
+            return lease.value, None
+        elif lease.owner is not None or lease.kind != kind:
+            raise RuntimeError(f"{owner}: incompatible live lease {key}")
+        else:
+            lease.owner = owner
+
+        def release() -> None:
+            lease.owner = None
+            if self.pending is None:
+                lease.close()
+                del self._leases[key]
+
+        return lease.value, release
 
     def lease_stream(self, owner: InstanceId, name: str, device: int = 0) -> tuple[Stream, Callable[[], None]]:
         if self._platform is None:
@@ -61,4 +143,5 @@ class Resources:
     def held_by(self, owner: InstanceId) -> list[str]:
         out = [f"stream:{n}@{d}" for (n, d), lease in self._streams.items() if owner in lease.holders]
         out += [f"buffer:{n}" for (o, n) in self._buffers if o == owner]
+        out += [f"lease:{k[1]}" for k, lease in self._leases.items() if lease.owner == owner]
         return sorted(out)

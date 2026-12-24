@@ -9,6 +9,7 @@ import os
 import signal
 import time
 from pathlib import Path
+from typing import Any
 
 import msgspec
 import pytest
@@ -80,6 +81,8 @@ def test_a_failing_build_step_fails_the_change_before_anything_paused(tmp_path: 
             assert "change.build_failed" in codes, r.diagnostics
             reason = next(d.reason for d in r.diagnostics if d.code == "change.build_failed")
             assert "toyc.versioned" in reason and "exited with 3" in reason, reason
+            assert any(str(p) in reason for p in ALL), reason
+            assert "toyc.builder: intentional failure on build" in reason, reason
             assert "pause" not in r.timings, r.timings  # it never got that far
             assert e.coord.identity == old
             for p in ALL:
@@ -89,6 +92,17 @@ def test_a_failing_build_step_fails_the_change_before_anything_paused(tmp_path: 
             assert builds(log)  # the steps did run
 
     run(main())
+
+
+def test_tail_build_log_preserves_single_long_line() -> None:
+    import tempfile
+    from core.change.participant import _tail_build_log  # pyright: ignore[reportPrivateUsage]
+
+    with tempfile.TemporaryFile(mode="w+b") as log:
+        log.write(b"prefix\n" + b"X" * 5000 + b"FINAL_ERR\n")
+        log.flush()
+        tail = _tail_build_log(log, max_bytes=4096)
+        assert tail.endswith("FINAL_ERR") and len(tail) > 1000
 
 
 def alive(pid: int) -> bool:
@@ -141,9 +155,35 @@ def test_an_undone_build_step_leaves_no_compiler_and_no_lock_and_the_source_buil
     run(main())
 
 
-@pytest.mark.parametrize("parent_still_visible", [False, True], ids=["host-killed", "term-before-reparenting"])
+def test_killing_build_leader_reaps_orphans_in_separate_process_groups(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "compile_s").write_text("60")
+    monkeypatch.setenv("TOYC_BUILD_WORK", str(work))
+    monkeypatch.setenv("TOYC_BUILD_LOG", str(tmp_path / "builds.log"))
+    pids = work / "pids"
+
+    async def main() -> None:
+        async with engine(tmp_path / "engine", prepare_timeout_s=10) as e:
+            e.planner.script = lambda inp: ActionPlan(procs=[p for p in reload_with_build(inp).procs if p.proc == W1])
+            change = asyncio.ensure_future(e.coord.submit(e.code_change()))
+            await wait_until(lambda: pids.exists() and len(pids.read_text().split()) == 2)
+            ninja, compiler = map(int, pids.read_text().split())
+            sid = os.getsid(ninja)
+            assert sid == os.getsid(compiler) and sid != os.getsid(0)
+            assert os.getpgid(ninja) != os.getpgid(compiler)
+            os.kill(sid, signal.SIGKILL)
+            result = await change
+            assert result.status == "aborted" and "pause" not in result.timings
+            assert not any(Path(f"/proc/{pid}").exists() for pid in (sid, ninja, compiler))
+            assert await e.epochs_advance(W1)
+
+    run(main())
+
+
 def test_a_build_step_whose_process_was_killed_takes_its_compilers_with_it(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent_still_visible: bool) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """SIGKILL to the process whose step compiles: nobody is left to stop the step's session from
     outside. Before, the step got SIGTERM from the kernel, let its lock go and killed the ``ninja``
     it waited for, and that was all: the compiler ``ninja`` had started went on, beside the next
@@ -166,12 +206,7 @@ def test_a_build_step_whose_process_was_killed_takes_its_compilers_with_it(
             its = compilers()  # ninja and nvcc of the one step that compiles; the others wait on the lock
             host = int((work / "host").read_text())
             assert host in [e.c.sup.local_pid(p) for p in ALL]
-            if parent_still_visible:
-                # Deliver the parent-death signal to the build leader while getppid() still returns
-                # the host PID, as can happen while a multithreaded host is exiting on Linux.
-                os.kill(os.getsid(its[0]), signal.SIGTERM)
-            else:
-                os.kill(host, signal.SIGKILL)
+            os.kill(host, signal.SIGKILL)
             await wait_until(lambda: not any(alive(p) for p in its), timeout=10)  # a 1 s grace: they ignore SIGTERM
             r = await change
             assert r.status != "committed", r
@@ -213,3 +248,167 @@ def test_a_bad_build_entry_is_refused_by_the_manifest_check() -> None:
 
     bad = parse_manifest(manifest_toml("toyc.x", "toyc.x:X", build="not an entry"))
     assert isinstance(bad, Failed) and "bad build" in str(bad.diagnostics), bad
+
+
+def test_build_steps_deduplicate_per_host_across_same_role_workers(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Multiple same-role workers on one host share a single build step per host (Wave 1), while
+    different hosts still build independently and all workers reload the new unit."""
+    from core.change.config import ChangeTunables
+    from core.change.coordinator import Coordinator
+    from core.change.eventlog import EventLog
+    from core.change.types import ChangeSet
+    from tests.framework.change.engine import UNITS, Scripted
+    from tests.framework.cluster.harness import VERSIONED_V2, build_tree, cluster, proc, role, topology
+
+    log = tmp_path / "builds.log"
+    monkeypatch.setenv("TOYC_BUILD_LOG", str(log))
+    monkeypatch.setenv("TOYC_BUILD_S", "0.2")
+
+    async def main() -> None:
+        async with cluster(tmp_path / "cluster", ["host-a", "host-b"]) as c:
+            planner = Scripted(c)
+            coord = Coordinator(c.sup, EventLog(tmp_path / "events.sqlite", c.blobs), planner=planner,
+                                tun=ChangeTunables(coordinator_timeout_s=30.0, drain_timeout_s=5.0))
+            await coord.start()
+            topo = topology(tmp_path / "cluster", ["host-a", "host-b"], ["host-a", "host-a", "host-b", "host-b"],
+                            [role("sched", UNITS, hosts=["host-a"]), role("worker", UNITS)])
+            started = await coord.startup(c.blobs.ingest_tree(build_tree(tmp_path / "cluster")), topo)
+            assert started.status == "committed", started.diagnostics
+            workers = [proc("host-a", "worker", 0), proc("host-a", "worker", 1),
+                       proc("host-b", "worker", 2), proc("host-b", "worker", 3)]
+            try:
+                planner.script = lambda _inp: ActionPlan(procs=[
+                    ProcActions(p, reload=ReloadPlan(changed_modules=["toyc.versioned"], units_to_reload=[BUILT]))
+                    for p in workers
+                ])
+                h = c.blobs.put(VERSIONED_V2.encode())
+                r = await coord.submit(ChangeSet(base=coord.identity, files={"engine/toyc/versioned.py": h}))
+                assert r.status == "committed", r.diagnostics
+                lines = builds(log)
+                assert len(lines) == 2, lines  # one builder on host-a, one on host-b (not 4)
+                for p in workers:
+                    assert [ln for ln in c.log_of(p) if ln.startswith("versioned")][-1] == "versioned v2"
+                ran_build = [p for p in workers if any("build step toyc.builder:make done" in ln for ln in c.output_of(p))]
+                assert len(ran_build) == 2 and {p.host for p in ran_build} == {"host-a", "host-b"}
+            finally:
+                coord.close()
+                await c.sup.stop_all()
+
+    run(main())
+
+
+def test_wave1_build_failure_aborts_before_preparing_delegated_peers(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When the elected builder fails in Wave 1, delegated same-host peers never run a build or
+    pause, and the cluster stays healthy on the old identity."""
+    from core.change.config import ChangeTunables
+    from core.change.coordinator import Coordinator
+    from core.change.eventlog import EventLog
+    from core.change.types import ChangeSet
+    from core.supervisor.protocol import ProcStatusReport, Status
+    from tests.framework.change.engine import UNITS, Scripted
+    from tests.framework.cluster.harness import VERSIONED_V2, build_tree, cluster, proc, role, topology
+
+    log = tmp_path / "builds.log"
+    monkeypatch.setenv("TOYC_BUILD_LOG", str(log))
+    monkeypatch.setenv("TOYC_BUILD_FAIL", "1")
+
+    async def main() -> None:
+        async with cluster(tmp_path / "cluster", ["host-a"]) as c:
+            planner = Scripted(c)
+            coord = Coordinator(c.sup, EventLog(tmp_path / "events.sqlite", c.blobs), planner=planner,
+                                tun=ChangeTunables(coordinator_timeout_s=30.0, drain_timeout_s=5.0))
+            await coord.start()
+            topo = topology(tmp_path / "cluster", ["host-a"], ["host-a", "host-a"], [role("worker", UNITS)])
+            started = await coord.startup(c.blobs.ingest_tree(build_tree(tmp_path / "cluster")), topo)
+            assert started.status == "committed", started.diagnostics
+            workers = [proc("host-a", "worker", 0), proc("host-a", "worker", 1)]
+            old = coord.identity
+            try:
+                planner.script = lambda _inp: ActionPlan(procs=[
+                    ProcActions(p, reload=ReloadPlan(changed_modules=["toyc.versioned"], units_to_reload=[BUILT]))
+                    for p in workers
+                ])
+                h = c.blobs.put(VERSIONED_V2.encode())
+                r = await coord.submit(ChangeSet(base=coord.identity, files={"engine/toyc/versioned.py": h}))
+                assert r.status == "aborted" and not coord.recovery_required, r
+                assert any(d.code == "change.build_failed" for d in r.diagnostics)
+                assert len(builds(log)) == 1  # only the Wave 1 builder ran
+                for p in workers:
+                    st = (await c.sup.call(p, Status())).unwrap()
+                    assert isinstance(st, ProcStatusReport)
+                    assert st.identity == old and not st.paused
+                    assert [ln for ln in c.log_of(p) if ln.startswith("versioned")][-1] == "versioned v1"
+            finally:
+                coord.close()
+                await c.sup.stop_all()
+
+    run(main())
+
+
+def test_plan_prepare_waves_respects_device_arch_and_env(tmp_path: Path) -> None:
+    """Only peers with identical host, role, platform, non-device env, and device_arch deduplicate."""
+    from types import SimpleNamespace
+
+    from core.change.blobs import BlobStore
+    from core.change.coordinator import Coordinator
+    from core.change.eventlog import EventLog
+    from core.common.ids import Identity, UnitId
+    from core.supervisor.protocol import CheckIn, ProcSpec
+    from tests.framework.cluster.harness import proc
+    from unit.runtime.types import ProcessPlan
+
+    def make_rec(p: object, *, env: dict[str, str], arch: str) -> Any:
+        from core.common.ids import ProcId
+        assert isinstance(p, ProcId)
+        plan = ProcessPlan(p, Identity("v1"), [BUILT])
+        ps = ProcSpec(p, Identity("v1"), plan, "unused", "127.0.0.1", env=env, platform="cuda_graph")
+        ci = CheckIn(p, 1, Identity("v1"), {}, [], [], [], [], device_arch=arch)
+        return SimpleNamespace(spec=ps, checkin=ci, units=[])
+
+    w0 = proc("host-a", "worker", 0)
+    w1 = proc("host-a", "worker", 1)
+    w2 = proc("host-b", "worker", 2)
+    pas = [ProcActions(p, reload=ReloadPlan(changed_modules=["toyc.versioned"], units_to_reload=[BUILT]))
+           for p in (w0, w1, w2)]
+
+    ev_log = EventLog(tmp_path / "ev.sqlite", BlobStore(tmp_path / "blobs"))
+
+    def plan_waves(recs: dict[Any, Any]) -> tuple[list[Any], list[Any]]:
+        sup = SimpleNamespace(procs=recs)
+        coord = Coordinator(sup, ev_log, planner=SimpleNamespace())  # type: ignore[arg-type]
+        return coord._plan_prepare_waves(pas)  # pyright: ignore[reportPrivateUsage]
+
+    # Homogeneous same-host workers (differing only in CUDA_VISIBLE_DEVICES) deduplicate; other host stays Wave 1
+    w1_res, w2_res = plan_waves({
+        w0: make_rec(w0, env={"CUDA_VISIBLE_DEVICES": "0", "TORCH_EXTENSIONS_DIR": "/c"}, arch="cuda:100:148"),
+        w1: make_rec(w1, env={"CUDA_VISIBLE_DEVICES": "1", "TORCH_EXTENSIONS_DIR": "/c"}, arch="cuda:100:148"),
+        w2: make_rec(w2, env={"CUDA_VISIBLE_DEVICES": "0", "TORCH_EXTENSIONS_DIR": "/c"}, arch="cuda:100:148"),
+    })
+    assert [pa.proc for pa, _ in w1_res] == [w0, w2]
+    assert [(pa.proc, skip) for pa, skip in w2_res] == [(w1, [UnitId("toyc.versioned")])]
+
+    # Heterogeneous GPU arch on same host must NOT deduplicate
+    w1_res, w2_res = plan_waves({
+        w0: make_rec(w0, env={}, arch="cuda:89:128"),
+        w1: make_rec(w1, env={}, arch="cuda:100:148"),
+        w2: make_rec(w2, env={}, arch="cuda:100:148"),
+    })
+    assert [pa.proc for pa, _ in w1_res] == [w0, w1, w2] and w2_res == []
+
+    # Different build cache dir in env must NOT deduplicate
+    w1_res, w2_res = plan_waves({
+        w0: make_rec(w0, env={"TORCH_EXTENSIONS_DIR": "/a"}, arch="cuda:100:148"),
+        w1: make_rec(w1, env={"TORCH_EXTENSIONS_DIR": "/b"}, arch="cuda:100:148"),
+        w2: make_rec(w2, env={"TORCH_EXTENSIONS_DIR": "/a"}, arch="cuda:100:148"),
+    })
+    assert [pa.proc for pa, _ in w1_res] == [w0, w1, w2] and w2_res == []
+
+    # Invalid CUDA arch on one rank must NOT be hidden by a valid peer
+    w1_res, w2_res = plan_waves({
+        w0: make_rec(w0, env={}, arch="cuda:100:148"),
+        w1: make_rec(w1, env={}, arch=f"cuda:invalid:{w1}"),
+        w2: make_rec(w2, env={}, arch="cuda:100:148"),
+    })
+    assert [pa.proc for pa, _ in w1_res] == [w0, w1, w2] and w2_res == []

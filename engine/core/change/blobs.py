@@ -33,14 +33,25 @@ class BlobStore:
     def put(self, data: bytes) -> str:
         h = content_hash(data)
         path = self._path(h)
-        if path.exists():
+        try:
+            same_size = path.stat().st_size == len(data)
+        except FileNotFoundError:
+            same_size = False
+        if same_size:
             os.utime(path)  # uploaded again: its grace period starts again (change.md §5.1)
         else:
             path.parent.mkdir(exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=path.parent)
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-            os.replace(tmp, path)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
         return h
 
     def age(self, h: str) -> float:

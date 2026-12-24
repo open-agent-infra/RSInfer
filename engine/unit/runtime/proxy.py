@@ -68,5 +68,10 @@ class ServiceProxy:
         return f"<proxy {self._provision!r}>"
 
 
+def provider(obj: Any) -> Any:
+    """Inspect declared protocols on the target. Calls still go through its revocable proxy."""
+    return provision_of(obj).target() if isinstance(obj, ServiceProxy) else obj
+
+
 def provision_of(proxy: ServiceProxy) -> Provision:
     return object.__getattribute__(proxy, "_provision")

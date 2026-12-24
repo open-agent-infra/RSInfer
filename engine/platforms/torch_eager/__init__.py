@@ -35,7 +35,7 @@ from platforms.base import (
 NAME = "torch_eager"
 
 DTYPES: dict[str, torch.dtype] = {
-    "u8": torch.uint8, "i8": torch.int8, "bf16": torch.bfloat16, "f16": torch.float16,
+    "u8": torch.uint8, "i8": torch.int8, "fp8": torch.float8_e4m3fn, "fp8_e4m3": torch.float8_e4m3fn, "bf16": torch.bfloat16, "f16": torch.float16,
     "f32": torch.float32, "i32": torch.int32, "i64": torch.int64, "f64": torch.float64,
 }
 """The platform's dtype names and the torch dtypes they stand for."""
@@ -98,7 +98,7 @@ class TorchEagerPlatform:
             for i in range(torch.cuda.device_count()):
                 props = torch.cuda.get_device_properties(i)
                 out.append(DeviceInfo(i, props.name, props.total_memory,
-                                      ["cuda", f"sm_{props.major}{props.minor}"]))
+                                      ["cuda", f"sm_{props.major}{props.minor}"], props.multi_processor_count))
             return out
         try:
             total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
@@ -167,6 +167,10 @@ class TorchEagerPlatform:
         d = self._device(device)
         if self._cuda:
             torch.cuda.synchronize(d)
+
+    def reclaim_memory(self) -> None:
+        if self._cuda and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def graph(self) -> GraphRecorder:
         raise NotImplementedError("torch_eager runs eagerly: it records no graphs")

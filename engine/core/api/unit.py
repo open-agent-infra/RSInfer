@@ -14,10 +14,8 @@ from typing import Any
 import msgspec
 
 from core.change.blobs import content_hash
-from core.change.coordinator import PlanInput
-from core.change.state import apply_changeset
-from core.change.types import ChangeSet
-from core.common.result import Diagnostic, Failed, Ok, Result, fail
+from core.change.types import ChangeResult, ChangeSet
+from core.common.result import Failed, Ok, Result, fail
 from core.control.protocol import (
     ApiApplied,
     ApiApply,
@@ -47,7 +45,6 @@ class Api:
     """``ctrl.api@1``."""
 
     def __init__(self, ctx: Any) -> None:
-        self._ctx = ctx
         self._coord = ctx.use("ctrl.change@1")
         self._sup = ctx.use("ctrl.supervisor@1")
         self._blobs = ctx.use("ctrl.blobs@1")
@@ -61,7 +58,7 @@ class Api:
             case HaveBlobs():
                 return Ok(MissingBlobs(self._blobs.missing(msg.hashes)))
             case PutBlobs():
-                return self._put(msg)
+                return await asyncio.to_thread(self._put, msg)
             case ApiCheck():
                 return await self._check(msg.change)
             case ApiApply():
@@ -109,20 +106,11 @@ class Api:
                          source=source, meta=change.meta)
 
     async def _check(self, change: ApiChange) -> Result[msgspec.Struct]:
-        cs = self._changeset(change)
-        missing = self._blobs.missing(h for h in cs.files.values() if h is not None)
-        if missing:
-            return fail(COMPONENT, "check", f"{len(missing)} file contents are not uploaded", code="api.missing_blobs")
-        coord = self._coord
-        new = apply_changeset(coord.manifest, cs)
-        checker, identity = self._ctx.get("ctrl.manifest@1"), self._ctx.get("ctrl.identity@1")
-        if checker is None or identity is None:
-            return fail(COMPONENT, "check", "core.manifest or core.identity is not loaded", code="control.unit_missing")
-        r = await checker.check(PlanInput(cs, coord.identity, coord.manifest, new, self._sup.status()))
-        if isinstance(r, Failed):
-            return r
-        warnings: list[Diagnostic] = list(r.diagnostics)
-        return Ok(ApiChecked(identity.identity(new, self._sup.reference_platform), warnings))
+        result: ChangeResult = await self._coord.submit(self._changeset(change), dry_run=True)
+        if result.status != "planned":
+            return Failed(result.diagnostics)
+        assert result.new_identity is not None and result.plan is not None
+        return Ok(ApiChecked(result.new_identity, result.plan, result.diagnostics))
 
     async def _introspect(self) -> ApiIntrospection:
         running = [s.proc for s in self._sup.status() if s.state == "RUNNING"]

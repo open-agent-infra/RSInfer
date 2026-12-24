@@ -4,6 +4,9 @@ kind = "state"
 process = ["worker"]
 entry = "worker.comm.unit:Unit"
 
+[capabilities]
+collective = true
+
 [provides]
 services = ["comm.group@1"]
 
