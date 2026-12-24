@@ -159,6 +159,8 @@ class CheckIn(msgspec.Struct, frozen=True):
     sys_path: list[str]
     module_files: list[str]
     """Files of every loaded module under a code root; for the snapshot-only check."""
+    device_arch: str = ""
+    """Build-target device signature (e.g. ``cuda:100:148``) for per-host build deduplication."""
 
 
 class CheckedIn(msgspec.Struct, frozen=True):

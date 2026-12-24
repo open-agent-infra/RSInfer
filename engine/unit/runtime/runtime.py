@@ -13,6 +13,8 @@ Modelled on Cordis' Fiber and HMR, with deliberate differences:
 
 from __future__ import annotations
 
+import gc
+import hashlib
 import importlib
 import importlib.machinery
 import os
@@ -74,6 +76,7 @@ class _Slot:
     generation: int = 0
     instance: InstanceId | None = None
     obj: object | None = None
+    code_digest: str = ""
     regs: list[_Registration] = field(default_factory=list[_Registration])
     staged_provisions: dict[str, Provision] = field(default_factory=dict[str, Provision])
     provisions: dict[str, Provision] = field(default_factory=dict[str, Provision])
@@ -154,6 +157,7 @@ class UnitRuntime:
         self.flags = flags if flags is not None else RuntimeFlags()
         self.platform = platform
         self.resources = Resources(platform)
+        self.code_revision = 0
         self.framework = framework if framework is not None else FrameworkModules.default()
         self.faults: set[str] = set()
         """One-shot fault points for tests: ``"before_unload"``, ``"unload:<unit>"``,
@@ -186,21 +190,25 @@ class UnitRuntime:
             if isinstance(r, Failed):
                 return r
             errors: list[Diagnostic] = []
+            created: list[UnitId] = []
             for spec in plan.units:
                 if spec.id in self._slots:
                     errors.append(self._diag("load", f"unit {spec.id} listed twice", spec.id, "unit.duplicate"))
                     continue
                 errors += self._declare_unit(spec)
                 self._slots[spec.id] = _Slot(spec)
+                created.append(spec.id)
             errors += self._check_reads(plan.units)
             if errors:
-                for spec in plan.units:
-                    self._slots.pop(spec.id, None)
+                for uid in created:
+                    self._slots.pop(uid, None)
+                    self.config.retract_owner(uid)
                 return Failed(errors)
             self._settle()
             return self._settled_result()
 
-    def reload(self, plan: ReloadPlan, *, values: dict[str, Any] | None = None) -> Result[ReloadReport]:
+    def reload(self, plan: ReloadPlan, *, values: dict[str, Any] | None = None,
+               collective: bool = False) -> Result[ReloadReport]:
         """Execute a reload instruction. Call only at a safe point.
 
         ``values``: config values that change together with the reload. Units it builds read
@@ -208,7 +216,17 @@ class UnitRuntime:
         hooks of the other units are the caller's to run once it succeeded.
         """
         with self._operation():
-            return self._reload(plan, values or {})
+            if self.resources.pending is not None:
+                return self._reload(plan, values or {}, collective)
+            self.resources.begin(0)
+            result = self._reload(plan, values or {}, collective)
+            try:
+                self.resources.finish(0)
+            except Exception as exc:
+                return Failed([self._diag("release", str(exc), code=ESCALATE_PROCESS)])
+            finally:
+                self.reclaim_memory()
+            return result
 
     def stage_new_units(
         self, units: list[UnitSpec], *, code_root: str | None = None,
@@ -259,11 +277,19 @@ class UnitRuntime:
     def unload_all(self) -> Result[None]:
         """Process stop: unload every unit, users first."""
         with self._operation():
+            if self.resources.pending is None:
+                self.resources.begin(0)
             active = {s for s in self._slots.values() if s.state is InstanceState.ACTIVE}
             for slot in self._unload_order(active):
                 self._unload(slot, final=True)
             for slot in self._slots.values():
                 slot.state = InstanceState.DISPOSED
+            try:
+                self.resources.finish(self.resources.pending or 0)
+            except Exception as exc:
+                return Failed([self._diag("release", str(exc), code=ESCALATE_PROCESS)])
+            finally:
+                self.reclaim_memory()
             return Ok(None)
 
     def settle(self) -> None:
@@ -316,6 +342,18 @@ class UnitRuntime:
             changed_modules=plan.changed_modules, units_to_reload=old_reload, units_to_add=removed,
             units_to_remove=sorted(set(added) | set(staged)), new_code_root=self._code_root, config=config,
         )
+
+    def code_digests(self, units: Iterable[str]) -> dict[str, str]:
+        """Follow service bindings, including stateless layers outside the model's state layout."""
+        stack = [UnitId(u) for u in units]
+        digests: dict[str, str] = {}
+        while stack:
+            name = stack.pop()
+            slot = self._slots.get(name)
+            if slot is not None and name not in digests:
+                digests[name] = slot.code_digest
+                stack.extend(p.owner.unit for p in slot.uses.values())
+        return digests
 
     def spec_of(self, unit: str) -> UnitSpec | None:
         slot = self._slots.get(UnitId(unit))
@@ -537,9 +575,10 @@ class UnitRuntime:
 
     # ---------------------------------------------------- load & unload
 
-    def _settle(self) -> None:
+    def _settle(self, *, collective: bool = False) -> None:
         while (slot := self._next_ready()) is not None:
-            self._load(slot)
+            if not self._load(slot, collective=collective) and collective:
+                break
 
     def _next_ready(self) -> _Slot | None:
         pending = sorted((s for s in self._slots.values() if s.state is InstanceState.PENDING),
@@ -561,7 +600,7 @@ class UnitRuntime:
             fallback = fallback or s
         return fallback
 
-    def _load(self, slot: _Slot) -> bool:
+    def _load(self, slot: _Slot, *, collective: bool = False) -> bool:
         m = slot.manifest
         slot.generation += 1
         inst = InstanceId(self.proc, slot.id, slot.generation)
@@ -576,6 +615,10 @@ class UnitRuntime:
             with running_as(inst), read_phase("startup"):
                 self._fault(f"load:{slot.id}")
                 module = importlib.import_module(m.unit.entry_module)
+                # Standalone runtime loads also carry the identity of the actual entry code.
+                slot.code_digest = slot.spec.code_digest
+                if not slot.code_digest and module.__file__:
+                    slot.code_digest = hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()[:24]
                 cls = getattr(module, m.unit.entry_class)
                 obj = cls(ctx, view)
                 start = getattr(obj, "start", None)
@@ -586,6 +629,9 @@ class UnitRuntime:
             where = f" at {frames[-1].filename}:{frames[-1].lineno}" if frames else ""
             slot.error = f"{type(e).__name__}: {e}{where}"
             self._diag("load", slot.error, slot.id, "unit.load_failed")
+            if collective:
+                slot.state = InstanceState.FAILED
+                return False  # cleanup itself may involve the failed communicator
             self._teardown(slot)
             self._leak_check(slot, inst)
             slot.state = InstanceState.FAILED
@@ -602,6 +648,7 @@ class UnitRuntime:
         if missing:
             self._diag("load", f"declares but does not provide {missing}", slot.id,
                        "manifest.unprovided_service", severity="warning")
+        self.code_revision += 1
         self._load_log.append(slot.id)
         return True
 
@@ -650,6 +697,7 @@ class UnitRuntime:
         slot.fingerprint = []
         slot.obj = None
         slot.state = InstanceState.DISPOSED if final else InstanceState.PENDING
+        self.code_revision += 1
         self._unload_log.append(slot.id)
 
     def _dependents(self, slot: _Slot) -> set[_Slot]:
@@ -713,13 +761,16 @@ class UnitRuntime:
                 loaded[name] = Path(file)
         return ImportGraph(loaded).importers_closure(c for c in changed if c in loaded)
 
-    def _reload(self, plan: ReloadPlan, values: dict[str, Any]) -> Result[ReloadReport]:
+    def _reload(self, plan: ReloadPlan, values: dict[str, Any], collective: bool) -> Result[ReloadReport]:
         errors: list[Diagnostic] = []
         reload_specs = {s.id: s for s in plan.units_to_reload}
         removed = set(plan.units_to_remove)
         for uid in [*reload_specs, *removed]:
             if uid not in self._slots:
                 errors.append(self._diag("check", "no such unit in this process", uid, "unit.unknown"))
+        for uid in sorted(set(reload_specs) & removed):
+            errors.append(self._diag("check", "unit is listed for both reload and removal", uid,
+                                     "unit.reload_remove_conflict"))
         for spec in plan.units_to_add:
             slot = self._slots.get(spec.id)
             if slot is not None and not slot.staged:
@@ -767,6 +818,8 @@ class UnitRuntime:
                 self._fault(f"unload:{slot.id}")
             self._fault("after_unload")
             mods = self._purge_modules(accepted)
+            if targets:
+                self.reclaim_memory()
             self._fault("after_purge")
             paths = self._switch_root(plan.new_code_root)
             self._fault("after_switch")
@@ -794,7 +847,7 @@ class UnitRuntime:
             decl_errors += self._check_reads([*reload_specs.values(), *to_add])
             if decl_errors:
                 raise _Abort(decl_errors)
-            self._settle()
+            self._settle(collective=collective)
             self._fault("after_load")
             expected = {u for u, b in before.items() if b.state is InstanceState.ACTIVE} - removed
             expected |= {s.id for s in plan.units_to_add}
@@ -811,7 +864,7 @@ class UnitRuntime:
         except (_Abort, InjectedFault) as e:
             cause = e.diags if isinstance(e, _Abort) else [
                 diag(COMPONENT, "reload", f"fault injected at {e}", code="unit.injected_fault")]
-            rolled = self._rollback(before, config_before, mods, paths)
+            rolled = [] if collective else self._rollback(before, config_before, mods, paths)
             return Failed([*cause, *rolled])
 
         for slot in self._slots.values():
@@ -842,6 +895,7 @@ class UnitRuntime:
         if paths is not None:
             self._restore_paths(paths)
         importlib.invalidate_caches()
+        self.reclaim_memory()
         self.config.restore_entries(config_before)
         for uid in [u for u in self._slots if u not in before]:
             del self._slots[uid]
@@ -867,6 +921,15 @@ class UnitRuntime:
             f"{u} is {self._slots[u].state}" + (f": {self._slots[u].error}" if self._slots[u].error else
                                                  f", waiting for {self._missing(self._slots[u])}")
             for u in lost), code=ESCALATE_PROCESS, hint="restart the process")]
+
+    def reclaim_memory(self) -> None:
+        """Collect dropped unit instances and return cached device blocks to the runtime."""
+        gc.collect()
+        if self.platform is not None:
+            try:
+                self.platform.reclaim_memory()
+            except Exception:  # noqa: BLE001 - never let cache cleanup mask a reload or rollback error
+                pass
 
     def _purge_modules(self, accepted: set[str]) -> _ModuleBackup:
         """Drop changed modules and their importers from the module cache (§6.2 step 4)."""
@@ -1075,4 +1138,6 @@ class UnitRuntime:
                 path[:] = [e for e in path if not (e == root or e.startswith(root + os.sep))]
             self._staged_root = None
             importlib.invalidate_caches()
+        if staged:
+            self.reclaim_memory()
         self._settle()

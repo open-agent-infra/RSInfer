@@ -29,16 +29,31 @@ from core.supervisor.supervisor import SupervisorTunables
 from core.supervisor.topology import Topology
 
 
+async def _kill_agent(a: asyncio.subprocess.Process) -> None:
+    """SIGKILL the agent's session and reap it; a session that is already gone is not an error."""
+    if a.returncode is None:
+        try:
+            os.killpg(a.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    await a.wait()
+
+
 async def _spawn_agents(topo: Topology, control: str, platform: str, tunables: str
                         ) -> list[asyncio.subprocess.Process]:
     """One node agent per host of the topology, on this machine (single machine = one-host case)."""
     out: list[asyncio.subprocess.Process] = []
-    for h in topo.hosts:
-        out.append(await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "core.nodeagent", "--host", h.id, "--address", h.address,
-            "--supervisor", control, "--root", h.snapshot_root, "--platform", platform, "--tunables", tunables,
-            env=dict(os.environ), start_new_session=True,
-        ))
+    try:
+        for h in topo.hosts:
+            out.append(await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "core.nodeagent", "--host", h.id, "--address", h.address,
+                "--supervisor", control, "--root", h.snapshot_root, "--platform", platform, "--tunables", tunables,
+                env=dict(os.environ), start_new_session=True,
+            ))
+    except BaseException:
+        for a in out:  # detached sessions: nobody else holds them, so stop them here
+            await _kill_agent(a)
+        raise
     return out
 
 
@@ -56,15 +71,17 @@ async def serve(args: argparse.Namespace) -> int:
         control_tun=load_tunables(ControlTunables, "control", tun),
     )
     await cp.start()
-    agents = await _spawn_agents(topo, cp.address, args.platform, args.agent_tunables) if args.spawn_agents else []
+    agents: list[asyncio.subprocess.Process] = []
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     loop.add_signal_handler(signal.SIGTERM, stop.set)
     loop.add_signal_handler(signal.SIGINT, stop.set)
     code = 0
     try:
+        if args.spawn_agents:
+            agents = await _spawn_agents(topo, cp.address, args.platform, args.agent_tunables)
         ready = await cp.sup.wait_for_hosts([h.id for h in topo.hosts], cp.sup.tun.rpc_timeout_s)
-        result = ready if isinstance(ready, Failed) else await cp.boot(ingest(cp.blobs, args.source), topo, config)
+        result = ready if isinstance(ready, Failed) else await cp.boot(await asyncio.to_thread(ingest, cp.blobs, args.source), topo, config)
         line = {"control": cp.address, "result": msgspec.to_builtins(
             result.diagnostics if isinstance(result, Failed) else result.value)}
         (args.state_dir / "control.json").write_text(json.dumps(line))
@@ -72,14 +89,18 @@ async def serve(args: argparse.Namespace) -> int:
         if isinstance(result, Failed) or result.value.status != "committed":
             code = 1
         else:
-            await stop.wait()
+            waits = [asyncio.create_task(event.wait()) for event in (stop, cp.coord.fatal)]
+            _, pending = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            if cp.coord.fatal.is_set():
+                code = 2
     finally:
         await cp.sup.stop_all()
         cp.close()
         for a in agents:
             if a.returncode is None:
-                os.killpg(a.pid, signal.SIGKILL)
-                await a.wait()
+                await _kill_agent(a)
         zctx.destroy(linger=0)
     return code
 

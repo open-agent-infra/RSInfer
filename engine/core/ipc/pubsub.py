@@ -5,6 +5,9 @@ At most once: a slow subscriber loses messages, a publisher never blocks.
 
 from __future__ import annotations
 
+import math
+import time
+
 import msgspec
 import zmq
 import zmq.asyncio
@@ -46,7 +49,11 @@ def _decode(registry: SchemaRegistry, parts: list[bytes]) -> tuple[str, msgspec.
     msg = registry.unwrap(env.value)
     if isinstance(msg, Failed):
         return None
-    return parts[0].decode(), msg.value
+    try:
+        topic = parts[0].decode()
+    except UnicodeDecodeError:
+        return None
+    return topic, msg.value
 
 
 class Subscriber:
@@ -62,11 +69,23 @@ class Subscriber:
 
     def recv(self, timeout_s: float = 0.0) -> tuple[str, msgspec.Struct] | None:
         """Next message whose schema this process knows, or None on timeout."""
-        while self._sock.poll(int(timeout_s * 1000), zmq.POLLIN):
+        if timeout_s <= 0.0:
+            while self._sock.poll(0, zmq.POLLIN):
+                got = _decode(self._registry, self._sock.recv_multipart())
+                if got is not None:
+                    return got
+            return None
+        deadline = time.monotonic() + timeout_s
+        while True:
+            remaining_s = deadline - time.monotonic()
+            timeout_ms = 0 if remaining_s <= 0.0 else math.ceil(remaining_s * 1000)
+            if not self._sock.poll(timeout_ms, zmq.POLLIN):
+                return None
             got = _decode(self._registry, self._sock.recv_multipart())
             if got is not None:
                 return got
-        return None
+            if time.monotonic() >= deadline:  # a skipped message must not re-arm the whole budget
+                return None
 
     def close(self) -> None:
         self._sock.close(0)

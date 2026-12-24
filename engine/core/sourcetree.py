@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.common.ids import UnitId
-from core.common.manifest import MANIFEST_FILE, UnitManifest, load_manifest
+from core.common.manifest import MANIFEST_FILE, UnitManifest, build_files, load_manifest
 from core.common.result import Diagnostic, Failed, diag
 from core.supervisor.topology import Topology
 from unit.runtime.imports import scan_root
@@ -22,6 +22,8 @@ class UnitSource:
     directory: Path
     """Where its ``unit.toml`` is; the modules under it are the unit's code."""
     modules: list[str] = field(default_factory=list[str])
+    inputs: set[str] = field(default_factory=set[str])
+    code_digest: str = ""
 
 
 @dataclass
@@ -56,7 +58,12 @@ def read_tree(root: Path) -> Tree:
             errors.append(diag("core.manifest", "manifest", f"declared again in {path.parent.relative_to(root)}",
                                subject=m.id, code="manifest.duplicate_unit"))
             continue
-        units[m.id] = UnitSource(m, path.parent)
+        try:
+            inputs = build_files(root, path.parent, m.unit)
+        except ValueError as exc:
+            errors.append(diag(COMPONENT, "manifest", str(exc), subject=m.id, code="manifest.invalid"))
+            continue
+        units[m.id] = UnitSource(m, path.parent, inputs={"engine/" + p.relative_to(root).as_posix() for p in inputs})
     modules = scan_root(root)
     owner: dict[str, UnitId] = {}
     by_depth = sorted(units.values(), key=lambda s: len(s.directory.parts), reverse=True)

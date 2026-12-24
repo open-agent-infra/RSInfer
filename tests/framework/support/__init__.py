@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import textwrap
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,38 @@ events: list[tuple[str, str]] = []
 """Shared log that toy units append to; not an engine module, never purged."""
 
 PROC = ProcId(HostId("host-a"), "worker", 0)
+
+
+class LeaseOwner:
+    """A standalone test owner for kernel tests that instantiate solutions directly."""
+
+    def __init__(self) -> None:
+        from core.common.ids import InstanceId, UnitId
+        from core.context.resources import Resources
+
+        self.owner = InstanceId(PROC, UnitId("test"), 1)
+        self.resources = Resources(None)
+        self.cleanup: list[Callable[[], None]] = []
+
+    def retain(self, name: str, layout: Any, factory: Callable[[], Any], close: Callable[[Any], None],
+               **kwargs: Any) -> Any:
+        from core.context.resources import ResourceKind
+
+        value, release = self.resources.retain(self.owner, name, layout, factory, close,
+                                               kwargs.get("kind", ResourceKind.BACKING))
+        if release is not None:
+            self.cleanup.append(release)
+        return value
+
+    def retire(self, name: str, close: Callable[[], None], kind: Any) -> None:
+        self.retain(name, object(), lambda: close, lambda fn: fn(), kind=kind)
+
+    def close(self) -> None:
+        self.resources.begin(1)
+        for release in reversed(self.cleanup):
+            release()
+        self.cleanup.clear()
+        self.resources.finish(1)
 
 
 def _toml_list(items: list[str]) -> str:

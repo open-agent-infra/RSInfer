@@ -23,6 +23,7 @@ class InstanceState(StrEnum):
 
 class UnitSpec(msgspec.Struct, frozen=True):
     manifest: UnitManifest
+    code_digest: str = ""
 
     @property
     def id(self) -> UnitId:
@@ -38,6 +39,7 @@ class ProcessPlan(msgspec.Struct, frozen=True):
     config: dict[str, ConfigEntry] = {}
     code_root: str | None = None
     """The snapshot's ``engine/`` directory to import code from; ``None`` keeps sys.path."""
+    collective: bool = False
 
 
 class ReloadPlan(msgspec.Struct, frozen=True):

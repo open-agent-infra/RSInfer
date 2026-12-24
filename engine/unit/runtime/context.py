@@ -6,7 +6,7 @@ instance; unloading runs them in reverse order (unit-runtime.md §5).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Hashable, Iterable
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -15,6 +15,7 @@ from core.common.manifest import UnitManifest
 from core.context.config import ConfigView, UndeclaredConfigKey
 from core.context.config import plan_scope as _plan_scope
 from core.context.flags import RuntimeFlags
+from core.context.resources import ResourceKind
 from platforms.base import GuardedPlatform, Stream
 from unit.runtime.errors import (
     InactiveContextError,
@@ -172,6 +173,26 @@ class UnitContext:
         buf, release = self._rt.resources.lease_buffer(self.instance, name, factory)
         self._record(f"lease_buffer({name})", release)
         return buf
+
+    def retain[T](self, name: str, layout: Hashable, factory: Callable[[], T], close: Callable[[T], None],
+                  *, kind: ResourceKind = ResourceKind.BACKING) -> T:
+        """Hand off compatible storage at a safe point. Include device, group and ABI in layout."""
+        self._check_live()
+        value, release = self._rt.resources.retain(self.instance, name, layout, factory, close, kind)
+        if release is not None:
+            self._record(f"retain({name})", release)
+        return value
+
+    def retire(self, name: str, close: Callable[[], None], kind: ResourceKind) -> None:
+        """A generation-private resource, released in dependency order after a decision."""
+        self.retain(name, object(), lambda: close, lambda fn: fn(), kind=kind)
+
+    @property
+    def code_revision(self) -> int:
+        return self._rt.code_revision
+
+    def code_digests(self, units: Iterable[str]) -> dict[str, str]:
+        return self._rt.code_digests(units)
 
     def derived(self, name: str, *, rebuild: str, config: Iterable[str] = (), units: Iterable[str] = ()) -> None:
         """Register a derived artifact this unit built (a plan, a graph, a cached table).

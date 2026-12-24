@@ -15,6 +15,7 @@ closes a door, and they stop taking requests themselves once empty (a scheduler 
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -62,8 +63,15 @@ def plan(w: World) -> Result[ActionPlan]:
     topo = w.new.topology
     if topo is None:
         return Failed([diag(COMPONENT, "plan", "the system has no topology", code="deps.no_topology")])
+    graph = ImportGraph(w.new_tree.modules)
+    for source in w.new_tree.units.values():
+        modules = graph.imports_closure(_roots(source.manifest.unit))
+        paths = source.inputs | {"engine/" + w.new_tree.modules[m].relative_to(w.new_tree.root).as_posix()
+                                 for m in modules if m in w.new_tree.modules}
+        data = [(p, w.new.files[p]) for p in sorted(paths) if p in w.new.files]
+        source.code_digest = hashlib.sha256(msgspec.msgpack.encode(data)).hexdigest()[:24]
     if w.cs.source == "startup" or w.base_tree is None:
-        return Ok(ActionPlan(spawn=[_process_plan(d.proc, d.units, w.new_tree, w.new.config)
+        return Ok(ActionPlan(spawn=[_process_plan(d.proc, d.units, w.new_tree, w.new.config, topo)
                                     for d in _desired(w.new_tree, topo).values()], topology=topo))
     changed_paths = sorted(p for p in {*w.base.files, *w.new.files} if w.base.files.get(p) != w.new.files.get(p))
     # modified or deleted; a new file changes nothing that runs (new units are added, not reloaded)
@@ -76,7 +84,7 @@ def plan(w: World) -> Result[ActionPlan]:
     if bad:
         return Failed(bad)
 
-    p = _Planner(w, changed_paths, changed_modules)
+    p = _Planner(w, changed_paths, changed_modules, graph)
     old_topo = w.base.topology or topo
     want = _desired(w.new_tree, topo)
     had = _desired(w.base_tree, old_topo)
@@ -89,7 +97,7 @@ def plan(w: World) -> Result[ActionPlan]:
             stop.append(proc)
             continue
         d = want[proc]
-        after = _process_plan(proc, d.units, w.new_tree, w.new.config)
+        after = _process_plan(proc, d.units, w.new_tree, w.new.config, topo)
         why = p.restart_reason(proc, d, had.get(proc), old_topo, topo)
         if why:
             w.notes.append(f"{proc}: restart ({why})")
@@ -98,13 +106,13 @@ def plan(w: World) -> Result[ActionPlan]:
             procs.append(p.in_place(w.running[proc], d.units, after, leads_epochs=proc.role in leads))
     for proc in sorted(want):
         if proc not in w.running:
-            spawn.append(_process_plan(proc, want[proc].units, w.new_tree, w.new.config))
+            spawn.append(_process_plan(proc, want[proc].units, w.new_tree, w.new.config, topo))
     control: ProcActions | None = None
     if w.control is not None:
         units = w.new_tree.role_units(topo, CONTROL_ROLE)
         if p.natives_touch(units) or p.natives_touch([UnitId(u.unit) for u in w.control.units]):
             return Ok(ActionPlan(restart_engine=True, notes=["a native extension of a control-plane unit changed"]))
-        c = p.in_place(w.control, units, _process_plan(w.control.proc, units, w.new_tree, w.new.config))
+        c = p.in_place(w.control, units, _process_plan(w.control.proc, units, w.new_tree, w.new.config, topo))
         if c.reload is not None or c.config or c.stage or c.actions:
             control = c
     drain_timeout: float | None = None
@@ -136,11 +144,14 @@ def _desired(tree: Tree, topo: Topology) -> dict[ProcId, DesiredProc]:
     return out
 
 
-def _process_plan(proc: ProcId, units: list[UnitId], tree: Tree, values: dict[str, Any]) -> ProcessPlan:
+def _process_plan(proc: ProcId, units: list[UnitId], tree: Tree, values: dict[str, Any], topo: Topology) -> ProcessPlan:
     """What a process is: its units and the config keys they own or read, with this system's values."""
     config = config_entries([tree.units[u].manifest for u in units], [s.manifest for s in tree.units.values()],
                             values)
-    return ProcessPlan(proc, EMPTY, [UnitSpec(tree.units[u].manifest) for u in sorted(units)], config)
+    specs = [UnitSpec(tree.units[u].manifest, tree.units[u].code_digest) for u in sorted(units)]
+    collective = (topo.mesh.size > 1 and any(r.name == proc.role and r.per_rank for r in topo.roles)
+                  and any(s.manifest.capabilities.collective for s in specs))
+    return ProcessPlan(proc, EMPTY, specs, config, collective=collective)
 
 
 def _owners(tree: Tree) -> dict[str, tuple[UnitId, ConfigKeyDecl]]:
@@ -167,13 +178,23 @@ def _roots(unit: UnitSection) -> list[str]:
 
 
 class _Planner:
-    def __init__(self, w: World, changed_paths: list[str], changed_modules: list[str]) -> None:
+    def __init__(self, w: World, changed_paths: list[str], changed_modules: list[str], graph: ImportGraph) -> None:
         assert w.base_tree is not None
         self.w = w
         self.base_tree = w.base_tree
         self.changed_paths = changed_paths
         self.changed = set(changed_modules)
-        self.new_graph = ImportGraph(w.new_tree.modules)
+        for uid in sorted(w.base_tree.units.keys() & w.new_tree.units.keys()):
+            old, new = w.base_tree.units[uid], w.new_tree.units[uid]
+            touched = (old.inputs | new.inputs).intersection(changed_paths) | (old.inputs ^ new.inputs)
+            if touched:
+                # Re-import loaders too: __file__ and module-local caches belong to the old snapshot.
+                for source in (old, new):
+                    self.changed.update(source.modules)
+                    self.changed.update(_roots(source.manifest.unit))
+                    self.changed.update(m for p in source.inputs if (m := module_of(p)) is not None)
+                w.notes.append(f"{uid}: build inputs changed: {sorted(touched)}")
+        self.new_graph = graph
         self.base_graph = ImportGraph(w.base_tree.modules)
         self.owners = _owners(w.new_tree)
 
@@ -230,6 +251,9 @@ class _Planner:
         taken = sorted(k for k in m.config if k in declared)
         if taken:
             return f"it owns {taken}, declared here by another unit until the reload"
+        taken_services = sorted(name for name in m.provides.services if name in provided_now)
+        if taken_services:
+            return f"it provides {taken_services}, provided here by another unit until the reload"
         setting = sorted(k for k in m.reads.config if k in changed_keys)
         if setting:
             return f"it reads {setting}, which this change sets"
@@ -304,6 +328,27 @@ class _Planner:
         removed = before - target
         added = sorted(target - before)
         reload = {u for u in before & target if self.code_changed(u)}
+        # Reload staying units whose optional services appear, disappear, or change provider set
+        # so they rebind (e.g. frontend.http / core.sched / executors.pytorch / core.state.alloc
+        # when hot-installing or removing pd-disagg or hicache).
+        opt_changed_services: set[str] = set()
+        for u in added:
+            opt_changed_services.update(self._provides_new(u))
+        for u in removed:
+            opt_changed_services.update(self._provides_now(u))
+        for u in before & target:
+            opt_changed_services.update(set(self._provides_now(u)) ^ set(self._provides_new(u)))
+        if opt_changed_services:
+            for u in sorted(before & target):
+                if u in reload:
+                    continue
+                opt_new = set(w.new_tree.units[u].manifest.requires.optional)
+                old_s = self.base_tree.units.get(u)
+                opt_old = set(old_s.manifest.requires.optional) if old_s is not None else set()
+                hit = sorted((opt_new | opt_old) & opt_changed_services)
+                if hit:
+                    reload.add(u)
+                    w.notes.append(f"{intro.proc}: {u} reloads to rebind optional service(s) {hit}")
         new_values = {k: e.value for k, e in after.config.items()}
         changed_keys = {k: v for k, v in new_values.items() if k in intro.config and intro.config[k] != v}
         new_keys = {k: v for k, v in new_values.items() if k not in intro.config}
@@ -327,26 +372,24 @@ class _Planner:
                 pass  # rung 1: it takes the new value in place (ctx.on_config)
             else:
                 reload.add(r.unit)  # rung 2: a startup key, or read without a hook
-        for a in intro.artifacts:
-            if a.owner in reload or a.owner in removed:
-                continue
-            keys = set(a.config) & set(changed_keys)
-            built_from = set(a.units) & (reload | removed)
-            if not a.rebuild:
-                # No action rebuilds it in place: its owner is reloaded, after the units it was
-                # built from, and reloaded back after them if the change rolls back. An action
-                # would abort before that reverse reload, against the units being rolled back.
-                # A unit added here that registers with one of those units may change what the
-                # artifact would be built from (a kernel unit and the catalog), so it counts too.
-                registries = {s for u in a.units if u in w.new_tree.units
-                              for s in w.new_tree.units[u].manifest.provides.services}
-                joins = any(registries & set(w.new_tree.units[u].manifest.requires.services) for u in added)
-                if keys or built_from or joins:
+        # Take the fixed point first. Registration order is unrelated to graph dependency order.
+        joins = {s for u in added for s in w.new_tree.units[u].manifest.requires.services}
+        while True:
+            before_count = len(reload)
+            for a in intro.artifacts:
+                if a.owner in reload or a.owner in removed or a.rebuild:
+                    continue
+                if (set(a.config).intersection(changed_keys) or set(a.units) & (reload | removed)
+                        or any(joins.intersection(self._provides_new(u)) for u in a.units)):
                     reload.add(a.owner)
-                continue
-            if keys or built_from:
-                rebuild.setdefault((a.owner, a.name), (a.rebuild, set()))[1].update(keys)
+            if len(reload) == before_count:
+                break
+        for a in intro.artifacts:
+            if a.rebuild and (set(a.units) & (reload | removed) or set(a.config).intersection(changed_keys)):
+                rebuild.setdefault((a.owner, a.name), (a.rebuild, set()))[1].update(set(a.config) & changed_keys.keys())
         for (owner, name), (action, keys) in sorted(rebuild.items()):
+            if owner in reload or owner in removed:
+                continue
             actions.append(UnitAction(owner, action, {"artifact": name,
                                                       "config": {k: changed_keys[k] for k in sorted(keys)}}))
         for r in w.cs.state:
@@ -354,10 +397,14 @@ class _Planner:
                 actions.append(UnitAction(r.unit, r.action, dict(r.args)))
 
         early, why = self.staging(intro, added, target, changed_keys)
+        if after.collective:
+            # Constructors can join a communicator. Only build hooks and local prepares run before Pause.
+            early, why = [], {u: "the rank group has not reached its barrier" for u in added}
         for u, reason in sorted(why.items()):
             w.notes.append(f"{intro.proc}: {u} is added at the safe point: {reason}")
-        stage = [UnitSpec(w.new_tree.units[u].manifest) for u in early]
-        add_at_safe_point = [UnitSpec(w.new_tree.units[u].manifest) for u in added if u not in early]
+        specs = {s.id: s for s in after.units}
+        stage = [specs[u] for u in early]
+        add_at_safe_point = [specs[u] for u in added if u not in early]
         # keys new to this process: those of added units come with the units (participant), the others
         # (declared anew by a reloaded unit, or read from another role) are declared by the reload
         added_set = set(added)
@@ -365,7 +412,7 @@ class _Planner:
         if reload or removed or add_at_safe_point or self.changed:
             reload_plan = ReloadPlan(
                 changed_modules=sorted(self.changed),
-                units_to_reload=[UnitSpec(w.new_tree.units[u].manifest) for u in sorted(reload)],
+                units_to_reload=[specs[u] for u in sorted(reload)],
                 units_to_add=add_at_safe_point, units_to_remove=sorted(removed),
                 config={k: e for k, e in after.config.items() if k in new_keys and e.owner not in added_set},
             )

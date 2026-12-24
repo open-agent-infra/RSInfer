@@ -10,6 +10,7 @@ unit takes effect at the next change.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -38,7 +39,7 @@ from core.common.result import Diagnostic, Failed, Ok, Result, diag, fail
 from core.context.config import ConfigCommit, ConfigEntry, config_entries
 from core.control.protocol import API_REQUESTS
 from core.supervisor.protocol import ProcIntrospection
-from core.supervisor.supervisor import Supervisor, SupervisorTunables
+from core.supervisor.supervisor import Loss, Supervisor, SupervisorTunables
 from core.supervisor.topology import Topology
 from unit.runtime.host import introspection
 from unit.runtime.runtime import UnitRuntime
@@ -88,7 +89,12 @@ def materialize(blobs: BlobStore, files: dict[str, str], root: Path) -> Path:
                 dest = tmp / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(data)
-            os.rename(tmp, target)
+            try:
+                os.rename(tmp, target)
+            except OSError:
+                if not target.is_dir():
+                    raise
+                shutil.rmtree(tmp, ignore_errors=True)  # a concurrent caller published the same snapshot
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
@@ -126,6 +132,7 @@ class ControlPlane:
         self.coord = Coordinator(self.sup, self.log, planner=_Planner(self), checker=_Checker(self),
                                  identity_fn=self._identity, tun=change_tun, local=self.local)
         self.coord.on_result.append(self._after_change)
+        self.sup.loss_listeners.extend((self._on_loss, self.coord.process_loss))
         for name, obj in [(HOST_CHANGE, self.coord), (HOST_SUPERVISOR, self.sup), (HOST_BLOBS, self.blobs),
                           (HOST_EVENTS, self.log), (HOST_SELF, self)]:
             self.runtime.provide_host(name, obj)
@@ -170,8 +177,18 @@ class ControlPlane:
             else:
                 self._pins[d] -= 1
 
+    def _on_loss(self, loss: Loss) -> None:
+        path = self.state_dir / "unhealthy.json"
+        try:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_bytes(msgspec.json.encode(loss))
+            tmp.replace(path)
+        except OSError as exc:
+            print(f"control: failed to publish loss: {exc}", file=sys.stderr)
+
     def _after_change(self, result: ChangeResult) -> None:
-        del result
+        if result.status == "committed" and all(rec.state != "LOST" for rec in self.sup.procs.values()):
+            (self.state_dir / "unhealthy.json").unlink(missing_ok=True)
         self.prune_snapshots()
 
     def prune_snapshots(self) -> list[Path]:
@@ -207,10 +224,10 @@ class ControlPlane:
         """Load the control-plane units from ``files``, then start the engine: the startup change."""
         config = dict(config or {})
         try:
-            root = self.snapshot(files)
+            root = await asyncio.to_thread(self.snapshot, files)
         except (OSError, ValueError) as e:
             return fail(COMPONENT, "boot", f"cannot materialize the source: {e}", code="control.bad_source")
-        manifests, problems = discover(root)
+        manifests, problems = await asyncio.to_thread(discover, root)
         if problems:
             return Failed(problems)
         specs = [UnitSpec(m) for m in manifests if CONTROL_ROLE in m.unit.process]
@@ -328,7 +345,7 @@ class ControlParticipant:
                         code="control.unsupported_action",
                         hint="control-plane units have no unit actions or drains; restarting it restarts the engine")
         try:
-            root = self.cp.snapshot(files)
+            root = await asyncio.to_thread(self.cp.snapshot, files)
         except (OSError, ValueError) as e:
             return fail(COMPONENT, "prepare", f"cannot materialize the candidate: {e}", code="control.bad_source")
         for_new, now = new_unit_config(actions)
@@ -337,6 +354,7 @@ class ControlParticipant:
             if isinstance(r, Failed):
                 return r
             self.rt.config.discard_staged()  # validated; taken inside the reload at execute
+        self.rt.resources.begin(change_id)
         self.change = _Local(change_id, actions, str(root), for_new, now)
         return Ok(None)
 
@@ -376,6 +394,7 @@ class ControlParticipant:
 
     def commit(self, change_id: int) -> None:
         if self.change is not None and self.change.change_id == change_id:
+            self.rt.resources.finish(change_id)
             self.change = None
 
     def abort(self, change_id: int) -> list[Diagnostic]:
@@ -385,14 +404,23 @@ class ControlParticipant:
         self.change = None
         if c is None or c.change_id != change_id:
             return []
-        return [*c.undo_errors, *self._undo(c)]
+        errors = [*c.undo_errors, *self._undo(c)]
+        if not errors:
+            self.rt.resources.finish(change_id)
+        return errors
 
     def _undo(self, c: _Local) -> list[Diagnostic]:
         out: list[Diagnostic] = []
         if c.old_config:
-            self.rt.config.stage(c.old_config)
-            out += self.rt.config.commit().hook_failures
+            old_config = c.old_config
             c.old_config = {}
+            r = self.rt.config.stage(old_config)
+            if isinstance(r, Failed):
+                out += r.diagnostics
+                out.append(diag(COMPONENT, "abort", "the old config values could not be staged back",
+                                code="control.rollback_failed"))
+            else:
+                out += self.rt.config.commit().hook_failures
         if c.reverse is not None:
             r = self.rt.reload(with_fresh_modules(self.rt, c.reverse, c.root, c.modules_before))
             c.reverse = None

@@ -25,6 +25,8 @@ PEER_INVARIANTS = ["TypeOK", "ClosedNotActive", "RollbackPaused", "ServingMatche
 SEQUENCE_INVARIANTS = ["TypeOK", "ReceiptHasEvidence", "NoClosedReactivation", "CompletedFirstNotReopened", "NewTransactionPreserved",
                        "FailedFirstBlocksSecond", "RollbackPaused", "ServingMatchesEffect", "CommitBarrier",
                        "ExecutedEvidence", "HonestSecondCommit"]
+COLLECTIVE_INVARIANTS = ["TypeOK", "ReadyBarrier", "NoCollectiveRollback", "ReleaseBarrier",
+                         "FencedReplacement", "ValidatedBeforeOpen", "DurableOutcome"]
 INCARNATION_INVARIANTS = ["TypeOK", "SingleLiveProcess", "EveryLiveProcessTracked", "NoStaleStopKillsSuccessor",
                          "NoStaleReportChangesSuccessor", "GenerationNeverGoesBack", "RunningReportMatchesGeneration"]
 
@@ -38,6 +40,7 @@ def cases() -> list[dict[str, Any]]:
         out.append({"name": name, "module": module, "constants": {**constants, **(overrides or {})},
                     "invariants": {"Transaction": TX_INVARIANTS, "Participant": PEER_INVARIANTS,
                                    "SequentialTransactions": SEQUENCE_INVARIANTS,
+                                   "Collective": COLLECTIVE_INVARIANTS,
                                    "Incarnation": INCARNATION_INVARIANTS}[module],
                     "expected": expected})
 
@@ -94,6 +97,14 @@ def cases() -> list[dict[str, Any]]:
         add("mutant-" + bug, "Incarnation", incarnation, {"Bug": json.dumps(bug)}, invariant)
     for invariant in ["NeverReplacementRunning", "NeverSurvivedStaleStop"]:
         add("witness-" + invariant, "Incarnation", incarnation, expected=invariant)
+    group = {"Peers": "{1, 2}", "Bug": '"None"'}
+    add("collective", "Collective", group)
+    for bug, invariant in [("EarlyEnter", "ReadyBarrier"), ("CollectiveUndo", "NoCollectiveRollback"),
+                           ("EarlyFree", "ReleaseBarrier"), ("OverlapGroups", "FencedReplacement"),
+                           ("EarlyOpen", "ValidatedBeforeOpen"), ("IgnoreDecision", "DurableOutcome")]:
+        add("mutant-" + bug, "Collective", group, {"Bug": json.dumps(bug)}, invariant)
+    for invariant in ["NeverLocalAbort", "NeverNormalCommit", "NeverRestoreOld", "NeverRestoreNew"]:
+        add("witness-" + invariant, "Collective", group, expected=invariant)
     return out
 
 

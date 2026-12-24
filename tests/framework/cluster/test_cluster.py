@@ -30,6 +30,49 @@ def tree_hashes(root: Path) -> dict[str, int]:
     return {str(p.relative_to(root)): hash(p.read_bytes()) for p in sorted(root.rglob("*")) if p.is_file()}
 
 
+def test_log_rotation_and_exit_are_independent_of_inherited_stdout(tmp_path: Path,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    async def main() -> None:
+        worker = proc("local", "worker", 0)
+        identity = Identity("log")
+        agent = NodeAgent(host=worker.host, address="unused", supervisor="unused", snapshot_root=tmp_path / "snap",
+                          run_root=tmp_path / "runs", platform=PlatformInfo("fake"),
+                          tun=AgentTunables(log_max_bytes=1024, log_backups=2, mirror_stderr=False))
+        client = AsyncMock()
+        monkeypatch.setattr(agent, "client", client, raising=False)
+        package = agent.snapshot_dir(identity) / "engine/unit/runtime"
+        package.mkdir(parents=True)
+        for p in (package, package.parent):
+            (p / "__init__.py").touch()
+        (package / "host.py").write_text(
+            "import subprocess, sys, os, pathlib\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'])\n"
+            "pathlib.Path('descendant').write_text(str(child.pid))\n"
+            "os.write(1, b'a' * 20000)\nos.write(2, b'end')\n"
+        )
+        spec = ProcSpec(worker, identity, ProcessPlan(worker, identity, []), "unused", "127.0.0.1")
+        (await agent.spawn(spec)).unwrap()
+        rec = agent.procs[worker]
+        try:
+            await asyncio.wait_for(rec.exited.wait(), 5)
+            assert rec.exit_code == 0
+            client.call.assert_awaited_once()
+            async with asyncio.timeout(3):
+                path = rec.run_dir / "log"
+                while not path.is_file() or not path.read_bytes().endswith(b"end"):
+                    await asyncio.sleep(0.01)
+            paths = sorted(rec.run_dir.glob("log*"))
+            assert len(paths) == 3 and all(p.stat().st_size <= 1024 for p in paths)
+        finally:
+            child = rec.run_dir / "descendant"
+            if child.is_file():
+                os.kill(int(child.read_text()), signal.SIGKILL)
+
+    run(main())
+
+
 def test_cold_start_on_two_hosts_loads_only_snapshot_code(tmp_path: Path) -> None:
     async def main() -> None:
         async with cluster(tmp_path, ["host-a", "host-b"]) as c:
@@ -329,5 +372,62 @@ def test_concurrent_repeated_spawns_start_one_process(tmp_path: Path, monkeypatc
         slow.set()
         first, second = await both
         assert started == [0] and first == second == Ok(Spawned(w, 1001))
+
+    run(main())
+
+
+def test_spawning_host_uses_startup_heartbeat_grace(tmp_path: Path) -> None:
+    """Cold-starting hosts get ``startup_heartbeat_timeout_s`` grace, still expire if startup
+    stalls past it, and do not cliff-die immediately when ``CheckIn`` flips ``SPAWNING -> RUNNING``."""
+    async def main() -> None:
+        # 1) SPAWNING survives past heartbeat_timeout_s (0.25s) and expires past startup_heartbeat_timeout_s (1.5s)
+        async with cluster(
+            tmp_path / "c1",
+            ["host-a", "host-b"],
+            sup_tunables={"heartbeat_timeout_s": 0.25, "startup_heartbeat_timeout_s": 1.5, "monitor_interval_s": 0.05},
+        ) as c:
+            identity, files = c.ingest(build_tree(tmp_path / "c1"))
+            topo = topology(tmp_path / "c1", ["host-a", "host-b"], ["host-a", "host-b"], [
+                role("sched", ["toyc.idle"], hosts=["host-a"]),
+                role("worker", ["toyc.loop"]),
+            ])
+            (await c.sup.apply_topology(topo, identity, files, c.plan_for(identity))).unwrap()
+            w1 = proc("host-b", "worker", 1)
+            c.sup.procs[w1].state = "SPAWNING"
+            c.agents["host-b"].kill()
+            await asyncio.sleep(0.45)  # past heartbeat_timeout_s (0.25s), inside startup grace (1.5s)
+            assert not c.sup.hosts[HostId("host-b")].lost
+            loss = await c.wait_loss("machine_lost", timeout=4.0)  # must still expire past 1.5s
+            assert loss.host == "host-b" and loss.procs == [w1]
+            await c.sup.stop(proc("host-a", "worker", 0))
+            await c.sup.stop(proc("host-a", "sched", 0))
+
+        # 2) CheckIn after heartbeat_timeout_s refreshes grace_until so RUNNING does not cliff-die
+        async with cluster(
+            tmp_path / "c2",
+            ["host-a", "host-b"],
+            sup_tunables={"heartbeat_timeout_s": 0.4, "startup_heartbeat_timeout_s": 2.0, "monitor_interval_s": 0.05},
+        ) as c:
+            identity, files = c.ingest(build_tree(tmp_path / "c2"))
+            topo = topology(tmp_path / "c2", ["host-a", "host-b"], ["host-a", "host-b"], [
+                role("sched", ["toyc.idle"], hosts=["host-a"]),
+                role("worker", ["toyc.loop"]),
+            ])
+            (await c.sup.apply_topology(topo, identity, files, c.plan_for(identity))).unwrap()
+            w1 = proc("host-b", "worker", 1)
+            rec = c.sup.procs[w1]
+            assert rec.checkin is not None
+            saved_checkin = rec.checkin
+            rec.state = "SPAWNING"
+            c.agents["host-b"].kill()
+            await asyncio.sleep(0.55)  # host-b last_seen is now > heartbeat_timeout_s (0.4s)
+            assert not c.sup.hosts[HostId("host-b")].lost
+            c.sup._check_in(saved_checkin).unwrap()  # pyright: ignore[reportPrivateUsage]
+            await asyncio.sleep(0.15)  # would cliff-die on next 0.05s tick without grace_until
+            assert not c.sup.hosts[HostId("host-b")].lost
+            loss = await c.wait_loss("machine_lost", timeout=2.0)  # dead agent still detected after grace
+            assert loss.host == "host-b" and loss.procs == [w1]
+            await c.sup.stop(proc("host-a", "worker", 0))
+            await c.sup.stop(proc("host-a", "sched", 0))
 
     run(main())
