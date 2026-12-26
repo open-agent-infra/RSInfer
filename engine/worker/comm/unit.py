@@ -26,6 +26,7 @@ import math
 import os
 from collections.abc import Callable, Sequence
 from typing import Any
+from urllib.parse import urlsplit
 
 import torch
 import torch.distributed as dist
@@ -142,7 +143,12 @@ def join(size: int, rank: int, rendezvous: str, device_backend: str, timeout_s: 
     else:
         if not rendezvous:
             raise ValueError(f"comm.size = {size} needs comm.rendezvous (tcp://host:port or file:///path)")
-        dist.init_process_group(backend="gloo", init_method=rendezvous, rank=rank, world_size=size,
+        init_method = rendezvous
+        if gen := os.environ.get("RSINFER_RENDEZVOUS_GEN"):
+            parts = urlsplit(init_method)
+            if parts.scheme.lower() == "file" and parts.path and not parts.path.endswith("/"):
+                init_method = parts._replace(scheme="file", path=f"{parts.path}.{gen}").geturl()
+        dist.init_process_group(backend="gloo", init_method=init_method, rank=rank, world_size=size,
                                 timeout=datetime.timedelta(seconds=timeout_s))
     device_group = None
     if device_backend == "nccl":

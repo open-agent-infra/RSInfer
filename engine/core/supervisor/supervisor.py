@@ -47,8 +47,14 @@ from platforms.base import PlatformInfo
 from unit.runtime.types import InstanceState, ProcessPlan
 
 COMPONENT = "supervisor"
+RENDEZVOUS_GEN_ENV = "RSINFER_RENDEZVOUS_GEN"
 
 ProcState = Literal["DECLARED", "SPAWNING", "RUNNING", "STOPPING", "STOPPED", "LOST"]
+
+
+def _comparable_spec(spec: ProcSpec) -> ProcSpec:
+    env = {k: v for k, v in spec.env.items() if k != RENDEZVOUS_GEN_ENV}
+    return msgspec.structs.replace(spec, incarnation=0, start_epoch=None, env=env)
 
 
 class SupervisorTunables(msgspec.Struct, frozen=True):
@@ -367,8 +373,7 @@ class Supervisor:
         specs = {p: self._spec(topo, d, identity, plan_for) for p, d in desired.items()}
         current = {p: rec.desired for p, rec in self.procs.items() if rec.state == "RUNNING"}
         changed = {p for p in desired
-                   if p in current and specs[p] != msgspec.structs.replace(self.procs[p].spec, incarnation=0,
-                                                                         start_epoch=None)}
+                   if p in current and _comparable_spec(specs[p]) != _comparable_spec(self.procs[p].spec)}
         plan = diff_topology(current, desired, changed)
 
         to_spawn = [*plan.restart, *plan.start]
@@ -451,26 +456,33 @@ class Supervisor:
         return Ok(None)
 
     async def launch(self, plan: ProcessPlan, identity: Identity, topo: Topology, *,
-                     start_paused: bool = False) -> Result[None]:
+                     start_paused: bool = False, env: dict[str, str] | None = None) -> Result[None]:
         """Start one process of ``topo`` with ``plan``."""
         d = desired_procs(topo).get(plan.proc)
         if d is None:
             return fail(COMPONENT, "launch", "not part of the topology", subject=str(plan.proc),
                         code="supervisor.not_in_topology")
         plan = msgspec.structs.replace(plan, identity=identity)
-        spec = msgspec.structs.replace(self._spec(topo, d, identity, lambda _: plan), start_paused=start_paused)
-        return await self.spawn(d, spec)
+        spec = self._spec(topo, d, identity, lambda _: plan)
+        if env:
+            spec = msgspec.structs.replace(spec, env={**spec.env, **env})
+        return await self.spawn(d, msgspec.structs.replace(spec, start_paused=start_paused))
+
+    async def stop_for_relaunch(self, proc: ProcId) -> Result[None]:
+        """Stop a process while keeping its previous spec so ``relaunch_previous`` can restore it."""
+        old = self.procs.get(proc)
+        if old is None:
+            return Ok(None)
+        self._previous[proc] = (old.desired, old.spec)
+        return await self.stop(proc)
 
     async def relaunch(self, plan: ProcessPlan, identity: Identity, topo: Topology, *,
-                       start_paused: bool = False) -> Result[None]:
+                       start_paused: bool = False, env: dict[str, str] | None = None) -> Result[None]:
         """Replace a process; ``relaunch_previous`` undoes it."""
-        old = self.procs.get(plan.proc)
-        if old is not None:
-            self._previous[plan.proc] = (old.desired, old.spec)
-            r = await self.stop(plan.proc)
-            if isinstance(r, Failed):
-                return r
-        return await self.launch(plan, identity, topo, start_paused=start_paused)
+        r = await self.stop_for_relaunch(plan.proc)
+        if isinstance(r, Failed):
+            return r
+        return await self.launch(plan, identity, topo, start_paused=start_paused, env=env)
 
     async def relaunch_previous(self, proc: ProcId, *, epoch: int | None = None) -> Result[None]:
         prev = self._previous.get(proc)

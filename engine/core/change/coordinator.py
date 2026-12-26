@@ -18,9 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from dataclasses import dataclass, field
-from itertools import groupby
 from typing import Any, Protocol
 
 import msgspec
@@ -55,9 +55,9 @@ from core.common.ids import HostId, Identity, ProcId, UnitId
 from core.common.messages import Envelope
 from core.common.result import Diagnostic, Failed, Ok, Result, diag, fail
 from core.supervisor.protocol import ProcStatusReport, Status
-from core.supervisor.supervisor import Loss, ProcStatus, Supervisor
+from core.supervisor.supervisor import RENDEZVOUS_GEN_ENV as RENDEZVOUS_GEN_ENV, Loss, ProcStatus, Supervisor
 from core.supervisor.topology import Topology
-from unit.runtime.types import InstanceState, ReloadReport
+from unit.runtime.types import InstanceState, ProcessPlan, ReloadReport
 
 COMPONENT = "change"
 
@@ -147,11 +147,13 @@ class _Run:
     epoch: int | None = None
     retiring_group: bool = False
     lost: asyncio.Event = field(default_factory=asyncio.Event)
+    was_grouped: bool = False
     _t: float = field(default_factory=time.monotonic)
 
     @property
     def grouped(self) -> bool:
-        return (self.retiring_group or any(pa.collective for pa in self.plan.procs)
+        return (self.was_grouped or self.retiring_group
+                or any(pa.collective for pa in self.plan.procs)
                 or any(s.collective for s in self.plan.spawn))
 
     def lap(self, phase: str) -> None:
@@ -182,6 +184,7 @@ class Coordinator:
         self.identity: Identity = EMPTY
         self.manifest = IdentityManifest()
         self.state_version = 0
+        self._unpersisted: set[tuple[ProcId, UnitId]] = set()
         self.queue = ChangeQueue()
         self._prune_due_at = 0.0
         self.faults = Faults()
@@ -193,6 +196,8 @@ class Coordinator:
         self._running: _Run | None = None
         self._background: set[asyncio.Task[Any]] = set()
         self.on_result: list[Callable[[ChangeResult], None]] = []
+        self._launch_id = uuid.uuid4().hex[:8]
+        self._launch_gen = 0
 
     def process_loss(self, loss: Loss) -> None:
         run = self._running
@@ -407,7 +412,8 @@ class Coordinator:
             return self._done(cid, self._result("failed", cid, cs, None, None, [*notes, diag(
                 COMPONENT, "plan", f"the engine must restart: {why}", code="escalate.restart_engine",
                 hint="restart the engine from the new source")], plan=plan))
-        run = _Run(cid, cs, plan, new_identity, old_topology=self.sup.topology)
+        was_grouped = any(rec.spec.plan.collective for rec in self.sup.procs.values() if rec.state != "STOPPED")
+        run = _Run(cid, cs, plan, new_identity, old_topology=self.sup.topology, was_grouped=was_grouped)
         run.diags += notes
         run.timings["check+plan"] = time.monotonic() - t0
         self.log.record_identity(new_identity, new_manifest, old if old != EMPTY else None)
@@ -448,8 +454,10 @@ class Coordinator:
         # so it is current even when a participant could not be brought along.
         self.identity = run.identity
         self.manifest = new_manifest
-        if cs.state_only:
-            self.state_version += 1
+        if status == "committed":
+            if cs.state_only:
+                self.state_version += 1
+            self._unpersisted = (self._unpersisted - self._superseded(run)) | self._state_targets(run)
         return self._done(cid, self._result(status, cid, cs, run.identity, run, [*run.diags, *diags], old=old))
 
     def _done(self, cid: int, result: ChangeResult) -> ChangeResult:
@@ -466,30 +474,57 @@ class Coordinator:
                             subject=str(proc), code="change.bad_receipt")
         return reply
 
+    def _group_lost(self, run: _Run) -> bool:
+        return run.lost.is_set() or any(s.state == "LOST" for s in self.sup.status())
+
+    @staticmethod
+    def _state_targets(run: _Run) -> set[tuple[ProcId, UnitId]]:
+        req = {(r.unit, r.action) for r in run.cs.state}
+        return ({(pa.proc, ua.unit) for pa in run.prepared for ua in pa.actions if (ua.unit, ua.action) in req}
+                if req else set())
+
+    def _superseded(self, run: _Run) -> set[tuple[ProcId, UnitId]]:
+        gone = set(run.plan.stop) | set(run.restarted) | {pa.proc for pa in run.plan.procs if pa.restart is not None}
+        removed = {(pa.proc, uid) for pa in run.prepared if pa.reload for uid in pa.reload.units_to_remove}
+        return {k for k in self._unpersisted if k[0] in gone or k in removed}
+
+    async def _await_or_loss(
+        self, run: _Run, calls: list[tuple[ProcId, Awaitable[Result[msgspec.Struct]]]], *, fail_fast: bool = False,
+    ) -> dict[ProcId, Result[msgspec.Struct]] | None:
+        pending = {asyncio.ensure_future(c): proc for proc, c in calls}
+        lost = asyncio.create_task(run.lost.wait())
+        replies: dict[ProcId, Result[msgspec.Struct]] = {}
+        try:
+            while pending:
+                await asyncio.wait([lost, *pending], return_when=asyncio.FIRST_COMPLETED)
+                if self._group_lost(run):
+                    return None
+                for task in list(pending):
+                    if task.done():
+                        proc = pending.pop(task)
+                        answer: Result[msgspec.Struct] = (
+                            fail(COMPONENT, "rpc", "participant call cancelled",
+                                 subject=str(proc), code="change.call_cancelled")
+                            if task.cancelled() else task.result()
+                        )
+                        if fail_fast and isinstance(answer, Failed):
+                            raise _Abort(answer.diagnostics)
+                        replies[proc] = answer
+            return None if self._group_lost(run) else replies
+        finally:
+            lost.cancel()
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(lost, *pending, return_exceptions=True)
+
     async def _gather(self, calls: list[tuple[ProcId, Awaitable[Result[msgspec.Struct]]]]
                       ) -> dict[ProcId, msgspec.Struct]:
         run = self._running
         if run is not None and run.grouped:
-            pending = {asyncio.ensure_future(c): proc for proc, c in calls}
-            lost = asyncio.create_task(run.lost.wait())
-            replies: dict[ProcId, msgspec.Struct] = {}
-            try:
-                while pending:
-                    await asyncio.wait([lost, *pending], return_when=asyncio.FIRST_COMPLETED)
-                    if run.lost.is_set():
-                        raise _Abort([diag(COMPONENT, "group", "participant lost", code="change.group_lost")])
-                    for task in list(pending):
-                        if task.done():
-                            answer = task.result()
-                            if isinstance(answer, Failed):
-                                raise _Abort(answer.diagnostics)
-                            replies[pending.pop(task)] = answer.value
-                return replies
-            finally:
-                lost.cancel()
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(lost, *pending, return_exceptions=True)
+            replies = await self._await_or_loss(run, calls, fail_fast=True)
+            if replies is None:
+                raise _Abort([diag(COMPONENT, "group", "participant lost", code="change.group_lost")])
+            return {p: r.unwrap() for p, r in replies.items()}
         results = await asyncio.gather(*(c for _, c in calls))
         errors = [d for r in results if isinstance(r, Failed) for d in r.diagnostics]
         if errors:
@@ -520,7 +555,8 @@ class Coordinator:
         if rec is None or rec.checkin is None:
             return (proc,)
         spec = rec.spec
-        env_items = tuple(sorted((k, v) for k, v in spec.env.items() if k != "CUDA_VISIBLE_DEVICES"))
+        env_items = tuple(sorted((k, v) for k, v in spec.env.items()
+                                 if k not in ("CUDA_VISIBLE_DEVICES", RENDEZVOUS_GEN_ENV)))
         return (
             proc.host,
             proc.role,
@@ -667,19 +703,28 @@ class Coordinator:
             run.stopped.append(proc)
         # The processes of one role start together, role after role: units of ranks that compute
         # together wait for each other while they load (a communication group's rendezvous).
-        # groupby only merges consecutive keys, so sort by role first: a plan ordered by host
-        # interleaves roles, and a fragmented role batch would deadlock its load rendezvous.
-        restarts = {pa.proc: pa.restart for pa in run.plan.procs if pa.restart is not None}
-        starts = sorted([*restarts.values(), *run.plan.spawn], key=lambda plan: plan.proc.role)
-        for _, plans in groupby(starts, key=lambda plan: plan.proc.role):
+        # Group restarts and spawns by role and stop old processes first so growth never deadlocks.
+        by_role: dict[str, tuple[list[ProcessPlan], list[ProcessPlan]]] = {}
+        for plan in (pa.restart for pa in run.plan.procs if pa.restart is not None):
+            by_role.setdefault(plan.proc.role, ([], []))[0].append(plan)
+        for plan in run.plan.spawn:
+            by_role.setdefault(plan.proc.role, ([], []))[1].append(plan)
+        for role in sorted(by_role):
             assert topo is not None
-            together = list(plans)
-            if restarts and any(plan.collective for plan in together):
-                await self._started(self.sup.stop(plan.proc) for plan in together if plan.proc in restarts)
-            for plan in together:
-                (run.restarted if plan.proc in restarts else run.spawned).append(plan.proc)
-            await self._started((self.sup.relaunch if plan.proc in restarts else self.sup.launch)(
-                plan, run.identity, topo, start_paused=True) for plan in together)
+            role_restarts, role_spawns = by_role[role]
+            env = self._launch_env()
+            if role_restarts:
+                if any((rec := self.sup.procs.get(plan.proc)) is not None and rec.spec.plan.collective
+                       for plan in role_restarts):
+                    run.retiring_group = True
+                run.restarted += [plan.proc for plan in role_restarts]
+                stops = await asyncio.gather(*(self.sup.stop_for_relaunch(plan.proc) for plan in role_restarts))
+                errors = [d for r in stops if isinstance(r, Failed) for d in r.diagnostics]
+                if errors:
+                    raise _Abort(errors)
+            run.spawned += [plan.proc for plan in role_spawns]
+            await self._started(self.sup.launch(plan, run.identity, topo, start_paused=True, env=env)
+                                for plan in (*role_restarts, *role_spawns))
         if run.plan.topology is not None:
             self.sup.topology = run.plan.topology
         if run.plan.control is not None and self.local is not None:
@@ -687,6 +732,10 @@ class Coordinator:
             if isinstance(local, Failed):
                 raise _Abort(local.diagnostics)
         run.lap("execute")
+
+    def _launch_env(self) -> dict[str, str]:
+        self._launch_gen += 1
+        return {RENDEZVOUS_GEN_ENV: f"{self._launch_id}-{self._launch_gen}"}
 
     @staticmethod
     async def _started(starts: Iterable[Awaitable[Result[None]]]) -> None:
@@ -720,17 +769,18 @@ class Coordinator:
                 return fail(COMPONENT, phase, "confirmation deadline expired", code="change.commit_ack_timeout")
 
         for attempt in range(self.tun.commit_attempts):
+            if run.grouped and self._group_lost(run):
+                return [diag(COMPONENT, "group", "participant lost", code="change.group_lost")], resumed
             if not pending:
                 return [], resumed
             if time.monotonic() >= deadline:
                 break
             msg = Resume(run.id, run.identity, run.epoch) if resume else Commit(run.id)
             if run.grouped:
-                try:
-                    replies = await self._gather([(p, call(p, msg)) for p in pending])
-                except _Abort as exc:
-                    return exc.diags, resumed
-                results: list[Result[msgspec.Struct]] = [Ok(replies[p]) for p in pending]
+                replies = await self._await_or_loss(run, [(p, call(p, msg)) for p in pending])
+                if replies is None:
+                    return [diag(COMPONENT, "group", "participant lost", code="change.group_lost")], resumed
+                results: list[Result[msgspec.Struct]] = [replies[p] for p in pending]
             else:
                 results = await asyncio.gather(*(call(p, msg) for p in pending))
             retry: list[ProcId] = []
@@ -740,15 +790,27 @@ class Coordinator:
                 if not valid or not isinstance(ack, (Committed, Resumed)) \
                         or ack.change_id != run.id or ack.identity != run.identity:
                     retry.append(p)
-                    self.log.event(run.id, f"{phase}_unacknowledged", {"proc": str(p), "attempt": attempt + 1})
+                    detail: dict[str, Any] = {"proc": str(p), "attempt": attempt + 1}
+                    if isinstance(r, Failed):
+                        detail["errors"] = [d.code for d in r.diagnostics]
+                    self.log.event(run.id, f"{phase}_unacknowledged", detail)
                 elif isinstance(ack, Resumed):
                     resumed[p] = ack
             pending = retry
             if pending and attempt + 1 < self.tun.commit_attempts:
-                await asyncio.sleep(min(self.tun.commit_retry_interval_s, max(0.0, deadline - time.monotonic())))
+                delay = min(self.tun.commit_retry_interval_s, max(0.0, deadline - time.monotonic()))
+                if run.grouped:
+                    try:
+                        await asyncio.wait_for(run.lost.wait(), delay)
+                    except TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(delay)
+        if run.grouped and self._group_lost(run):
+            return [diag(COMPONENT, "group", "participant lost", code="change.group_lost")], resumed
         return [diag(COMPONENT, phase,
                      f"{phase} not confirmed for committed identity {run.identity}; restart the engine",
-                     subject=str(p), code="change.recovery_required") for p in pending], resumed
+                     subject=str(p), code=f"change.{phase}_unacknowledged") for p in pending], resumed
 
     def _resume_order(self, run: _Run, procs: list[ProcId]) -> list[list[ProcId]]:
         if not run.grouped:
@@ -785,6 +847,8 @@ class Coordinator:
                 if errors:
                     break
         run.lap("commit")
+        if not errors and run.grouped and self._group_lost(run):
+            errors = [diag(COMPONENT, "group", "participant lost", code="change.group_lost")]
         if errors and run.grouped:
             self.log.event(run.id, "confirmation_failed", {"errors": msgspec.to_builtins(errors)})
             recovery = await self._rebuild(run)
@@ -792,11 +856,13 @@ class Coordinator:
                 return "committed", recovery
             errors += recovery
         if errors:  # never infer that a lost process has stopped serving
-            unconfirmed = sorted({d.subject for d in errors})
-            return "failed", [*errors, diag(
-                COMPONENT, "commit", f"decided to commit identity {run.identity}, but {', '.join(unconfirmed)} did "
-                "not confirm it; the engine needs recovery and refuses further changes until then",
-                code="change.recovery_required", hint="restart the engine (v0 has no online recovery yet)")]
+            if not any(d.code == "change.recovery_required" for d in errors):
+                who = ", ".join(sorted({d.subject for d in errors if d.subject})) or "the group"
+                errors.append(diag(
+                    COMPONENT, "commit", f"decided to commit identity {run.identity}, but {who} did "
+                    "not confirm it; the engine needs recovery and refuses further changes until then",
+                    code="change.recovery_required", hint="restart the engine (v0 has no online recovery yet)"))
+            return "failed", errors
         self.recovery_required = False
         return "committed", []
 
@@ -807,7 +873,13 @@ class Coordinator:
         assert decision is not None
         target = run.identity if decision == "commit" else self.identity
         self.log.event(run.id, "group_revoked", {"decision": decision, "target": target})
+        lost_state = (bool((self._unpersisted - self._superseded(run)) | self._state_targets(run))
+                      if decision == "commit" else bool(self._unpersisted))
         try:
+            if lost_state:
+                raise _Abort([diag(COMPONENT, "recovery",
+                                   "cannot rebuild from cold manifest without losing committed state-only changes",
+                                   code="change.state_lost_on_rebuild")])
             errors = await self.sup.terminate_all()
             if errors:
                 raise _Abort(errors)
@@ -827,7 +899,8 @@ class Coordinator:
                 materialized = await self.sup.materialize(host.id, target, snapshot.files)
                 if isinstance(materialized, Failed):
                     raise _Abort(materialized.diagnostics)
-            await self._started(self.sup.launch(s, target, topo, start_paused=True) for s in starts)
+            env = self._launch_env()
+            await self._started(self.sup.launch(s, target, topo, start_paused=True, env=env) for s in starts)
             reports = await self._gather([(s.proc, self._call(s.proc, Status())) for s in starts])
             for spec in starts:
                 r = reports[spec.proc]
@@ -844,6 +917,8 @@ class Coordinator:
                         raise _Abort([diag(COMPONENT, "recovery", "wrong restart receipt", subject=str(p),
                                            code="change.replacement_not_ready")])
                     self.sup.committed(p, target, None)
+            if self._group_lost(run):
+                raise _Abort([diag(COMPONENT, "group", "participant lost", code="change.group_lost")])
             run.restarted = [s.proc for s in starts]
             self.log.event(run.id, "group_restored", {"target": target, "pids": {
                 str(p): self.sup.local_pid(p) for p in run.restarted}})
@@ -856,31 +931,47 @@ class Coordinator:
             return [*exc.diags, *cleanup, diag(COMPONENT, "recovery", "replacement fenced",
                                                code="change.recovery_required")]
 
-    async def _abort(self, run: _Run) -> list[Diagnostic]:
-        self.log.decide(run.id, "abort")  # before any Abort leaves
-        out: list[Diagnostic] = []
-        if run.plan.control is not None and self.local is not None:
-            local = self.local.abort(run.id)
-            if any(d.severity == "error" for d in local):  # the old control-plane units are not all back
-                self.recovery_required = True
-            out += local
-        if run.grouped and self.identity != EMPTY and (run.executing or run.lost.is_set()):
-            # No Abort RPC into a communicator which may already be stuck in a collective.
-            if self.recovery_required:
+    async def _finish_abort(self, run: _Run, out: list[Diagnostic], control_failed: bool) -> list[Diagnostic]:
+        if self.recovery_required and run.grouped and self.identity != EMPTY:
+            if control_failed:
                 out += await self.sup.terminate_all()
                 self.fatal.set()
             else:
                 out += await self._rebuild(run)
-            run.lap("abort")
-            return out
+        if self.recovery_required and not any(d.code == "change.recovery_required" for d in out):
+            out.append(diag(COMPONENT, "abort", "rollback or process stop is unconfirmed; restart the engine",
+                            code="change.recovery_required"))
+        run.lap("abort")
+        return out
+
+    async def _abort(self, run: _Run) -> list[Diagnostic]:
+        self.log.decide(run.id, "abort")  # before any Abort leaves
+        out: list[Diagnostic] = []
+        control_failed = False
+        if run.plan.control is not None and self.local is not None:
+            local = self.local.abort(run.id)
+            if any(d.severity == "error" for d in local):  # the old control-plane units are not all back
+                control_failed = True
+                self.recovery_required = True
+            out += local
+        if run.grouped and self.identity != EMPTY and (run.executing or self._group_lost(run)):
+            # No Abort RPC into a communicator which may already be stuck in a collective.
+            self.recovery_required = True
+            return await self._finish_abort(run, out, control_failed)
         if self.faults.take("skip_abort"):
             self.recovery_required = True
             out.append(diag(COMPONENT, "abort", "Abort not sent (injected)", code="change.injected_fault"))
         else:
             # After Execute, a participant reads Abort once its Execute is done, then reloads back.
             wait = self.tun.execute_timeout_s if run.executing else None
-            results = await asyncio.gather(*(self._call(pa.proc, Abort(run.id), timeout=wait) for pa in run.asked))
-            for pa, r in zip(run.asked, results, strict=True):
+            if run.grouped and self.identity != EMPTY:
+                replies = await self._await_or_loss(
+                    run, [(pa.proc, self._call(pa.proc, Abort(run.id), timeout=wait)) for pa in run.asked])
+                pairs = [] if replies is None else [(pa, replies[pa.proc]) for pa in run.asked]
+            else:
+                results = await asyncio.gather(*(self._call(pa.proc, Abort(run.id), timeout=wait) for pa in run.asked))
+                pairs = list(zip(run.asked, results, strict=True))
+            for pa, r in pairs:
                 if isinstance(r, Ok) and isinstance(r.value, Resumed) \
                         and r.value.change_id == run.id and r.value.rolled_back:
                     self.sup.uses_snapshots(pa.proc, r.value.snapshots)
@@ -899,12 +990,28 @@ class Coordinator:
                 out += r.diagnostics
             else:
                 self.sup.forget(proc)
+        unpersisted = {p for p, _ in self._unpersisted}
         for proc in run.restarted:
+            if proc in unpersisted:
+                self.recovery_required = True
+                r = await self.sup.stop(proc)
+                out += [*(r.diagnostics if isinstance(r, Failed) else []), diag(
+                    COMPONENT, "abort",
+                    "cannot restore process from cold spec without losing committed state-only changes",
+                    subject=str(proc), code="change.state_lost_on_rebuild")]
+                continue
             r = await self.sup.relaunch_previous(proc, epoch=run.epoch)
             if isinstance(r, Failed):
                 self.recovery_required = True
                 out += r.diagnostics
         for proc in run.stopped:  # their state is gone; they come back from the spec they had
+            if proc in unpersisted:
+                self.recovery_required = True
+                out.append(diag(
+                    COMPONENT, "abort",
+                    "cannot restore stopped process from cold spec without losing committed state-only changes",
+                    subject=str(proc), code="change.state_lost_on_rebuild"))
+                continue
             r = await self.sup.restart([proc], epoch=run.epoch)
             if isinstance(r, Failed):
                 self.recovery_required = True
@@ -913,13 +1020,11 @@ class Coordinator:
                 code="change.restarted_after_abort", severity="info")]
         if run.plan.topology is not None:
             self.sup.topology = run.old_topology
-        if self.recovery_required and run.grouped and not any(d.component == "control" for d in out):
-            out += await self._rebuild(run)
-        if self.recovery_required:
-            out.append(diag(COMPONENT, "abort", "rollback or process stop is unconfirmed; restart the engine",
-                            code="change.recovery_required"))
-        run.lap("abort")
-        return out
+        if run.grouped and self.identity != EMPTY and self._group_lost(run):
+            self.recovery_required = True
+            if not any(d.code == "change.group_lost" for d in out):
+                out.append(diag(COMPONENT, "abort", "participant lost during abort", code="change.group_lost"))
+        return await self._finish_abort(run, out, control_failed)
 
     # ------------------------------------------------------------ retention
 
