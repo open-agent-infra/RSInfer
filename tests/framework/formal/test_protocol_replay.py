@@ -140,6 +140,7 @@ class Work:
 
     def __init__(self, busy: bool, step: bool) -> None:
         self.busy, self.step = busy, step
+        self.capacity = {0: {"kv.paged": 8}}
 
     def open_requests(self) -> int:
         return int(self.busy)
@@ -218,6 +219,7 @@ def test_drain_trace(peer: Peer, monkeypatch: pytest.MonkeyPatch, case: str) -> 
         elif op == "Commit":
             for message in (Execute(1), Commit(1), Resume(1, V1)):
                 peer.send(message).unwrap()
+            assert not work.capacity
         elif op == "Abort":
             peer.send(Abort(1)).unwrap()
         else:

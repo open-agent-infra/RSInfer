@@ -183,6 +183,8 @@ class Unit:
             radix = RadixLedger(declarations, track_interval=config["alloc.mamba_track_interval"],
                                 max_states_per_path=config["alloc.mamba_max_states_per_path"],
                                 replay_tokens=config["alloc.prefix_replay_tokens"])
+            if config["spec.algorithm"]:
+                radix.separate_spec_tracks = 2 * config["spec.num_draft_tokens"] > radix.decode_grid
             if tier_factory is not None and tier_factory.enabled:
                 return tier_factory.wrap(domain, radix, declarations, domains=domains)
             if not tiers:

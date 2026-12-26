@@ -791,7 +791,8 @@ class PersistentBatch:
                 r2t.view(-1, self.page_size)[flat_idx] = pages_dev[:, None] * self.page_size + self._page_arange(device)
             return
         name = f"slots.{assign.kind}"
-        self.prepare([assign.kind])
+        if name not in self.tensors:
+            self.prepare((*self.track_kinds, assign.kind))
         last_val_by_row: dict[int, int] = {}
         for i, r in enumerate(r_list):
             a, b = offsets[i], offsets[i + 1]

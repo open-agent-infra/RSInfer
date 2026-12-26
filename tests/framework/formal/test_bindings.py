@@ -30,6 +30,8 @@ Transaction Participant SequentialTransactions Incarnation Collective Imports Im
 DrainGate EpochPause PrepareWaves Lease Mesh Admission Retention Control ProcessRPC Snapshots Publication
 UnitLifecycle Slices Config Resources ShmRing RingOwner TcpMux Reconnect RpcWaiters KernelLinks Refit
 StopHold CapturePool VirtualMapping ArtifactBuild
+Flights Rebase Requests Domains Buckets Recovery CapacityGate Pool Tracking PrefixLeases MatchMemo
+WorkerQueue BatchDelta UploadSlots CommGroups ReplayTicket DirtyTail SpecBounds AcceptRing HttpGate SendLock
 """.split())
 
 # Pin names, versions and observable fields. No generated copy of the implementation.

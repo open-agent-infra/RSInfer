@@ -1,39 +1,41 @@
-# RSInfer 核心框架的有限状态验证
+# RSInfer 核心框架、数据面与服务验证
 
-2026-12-26 · Tier 1 · 公开基线 `92223f6`
+2026-12-26 · Tier 1 基线 `92223f6` · Tier 2 基线 `0d49ff1`
 
-一次热更新可能同时遇到迟到的回执、进程换代和资源转交。这里检查三个问题。哪些单元必须重载？何时能恢复服务？旧实例退出后，谁仍有权读写资源？
+热更新遇到进程换代或迟到的回执时，哪些单元必须重载，什么时候能恢复服务？同样的交接问题也出现在推理过程中。前一个写入者还没退出，下一步能否复用页、图输入或接受长度槽？请求从准入转入发送时，排空方会不会漏算它？
 
-用 TLA+ 描述关键交接点，用 TLC 穷举有限域内的消息和故障顺序，再把选定轨迹交给真实 Python 实现。另用独立判据检查依赖闭包、共享内存布局、权重内容和资源关闭次序。
+用 TLA+ 描述交接点，TLC 穷举有限域内的消息和故障顺序。Python 测试在公开实现上回放选定轨迹，并用独立的所有权、位置和内容判据检查结果。
 
 ## 验证结果
 
-Linux CPU，Python 3.12.16，JDK 17，TLC 1.7.4，`OMP_NUM_THREADS=1`。实测并行运行 8 个 JVM，每个用例只用一个 TLC worker，固定随机种子和指纹参数。
+Linux CPU，Python 3.12.16，JDK 17，TLC 1.7.4，`OMP_NUM_THREADS=1`。并行运行 8 个 JVM，每个用例使用一个 TLC worker，固定随机种子和指纹参数。
 
 | 范围 | 模型 | 正常配置 | 其中含活性 | 不同状态 | 变体 | 见证 | TLC 合计 | Python 测试 | Hypothesis 状态机 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 控制面、事务、进程与运行时 | 24 | 34 | 28 | 51,933 | 98 | 73 | 205 | 202 | 2 |
-| IPC、内核、存储、文本与平台 | 11 | 11 | 11 | 4,563 | 59 | 37 | 107 | 122 | 3 |
-| **合计** | **35** | **45** | **39** | **56,496** | **157** | **110** | **312** | **324** | **5** |
+| Tier 1 控制面、事务、进程与运行时 | 24 | 34 | 28 | 51,933 | 98 | 73 | 205 | 202 | 2 |
+| Tier 1 IPC、内核、存储、文本与平台 | 11 | 11 | 11 | 4,563 | 59 | 37 | 107 | 122 | 3 |
+| Tier 2 数据面与服务 | 21 | 21 | 21 | 6,783 | 120 | 79 | 220 | 339 | 7 |
+| **合计** | **56** | **66** | **60** | **63,279** | **277** | **189** | **532** | **663** | **12** |
 
-- **正常配置**全部通过。状态数累加各正常配置的 `distinct_states`，跨配置不去重。
-- **变体**每次有意破坏一条规则，144 个安全性变体和 13 个活性变体全部触发指定性质。**见证**让正确模型反驳“永远到不了目标状态”的断言，110 条轨迹覆盖了提交、撤回、失效或重试等路径。
-- **Python 测试**按 pytest 展开参数后的用例计数，包含 5 个状态机和 8 个 `@given` 性质函数。通用检查和协议绑定计入第一行，状态容量测试计入第二行。Hypothesis 生成的样例不重复计数。
-- 两次独立运行的 `report.json` 和全部 267 份 `trace.json` 逐字节一致。全仓 Pyright 为 0 错误、0 警告，默认测试 `uv run pytest -n 8` 通过 713 项，formal 单独运行。
+- 66 个正常配置全部通过。状态数累加各正常配置的 `distinct_states`，跨配置不去重。253 个安全性变体和 24 个活性变体均触发指定性质。189 个见证用正确模型反驳“永远到不了目标状态”的断言。
+- Python 测试按 pytest 展开参数后的用例计数，含 12 个状态机及 12 个 `@given` 性质函数，生成样例不重复计数。通用绑定计入第一行。Tier 2 的 7 个状态机另以每个最多 300 例、每例最多 60 步、`derandomize=True` 加压，全部通过。
+- 两次独立运行的 `report.json` 和 466 份 `trace.json` 逐字节一致。全仓 Pyright 为 0 错误、0 警告，默认测试通过 713 项，formal 单独运行。
 
 ## 在 Linux 上复现
 
-在仓库根目录准备好 uv、JDK 17 和支持 `-MM` 的 `c++`。测试使用 CPU、共享内存和 Linux 文件锁。
+在仓库根目录执行，需 uv、JDK 17、支持 `-MM` 的 C++ 编译器、共享内存和 Linux 文件锁。示例使用 CPU 版 PyTorch。
 
 ```sh
 export OMP_NUM_THREADS=1
 uv sync --python 3.12 --extra cpu
-uv run python tests/framework/formal/run.py --bootstrap --jobs 4 --replay
+uv run pyright
+uv run python tests/framework/formal/run.py --bootstrap --jobs 8 --replay
+uv run pytest -n 8
 ```
 
-[运行器](run.py) 首次用 `--bootstrap` 下载并校验固定版本的 TLC，缓存到 `.tools/`。也可用 `--jar` 和 `--java` 指定工具。每个用例有独立目录，结果按声明顺序写入 `.runs/report.json`。在 `.runs/<用例名>/` 查看模型、配置、`tlc.log`、`result.json` 及反例或见证的 `trace.json`。
+[运行器](run.py) 首次用 `--bootstrap` 下载并校验 TLC，缓存到 `.tools/`。可用 `--jar` 和 `--java` 指定工具。用例按声明顺序汇总到 `.runs/report.json`，每个用例目录保留模型、配置、`tlc.log`、`result.json` 及反例或见证的 `trace.json`。
 
-若要核对确定性，完整运行后把第二份报告和轨迹写到独立目录。以下命令在仓库根目录执行。
+用独立目录核对确定性。先核对报告和轨迹文件集合，再逐个比较内容。
 
 ```sh
 runs=tests/framework/formal/.runs
@@ -42,24 +44,137 @@ uv run python tests/framework/formal/run.py --jobs 8 --output "$runs/repeat"
     set -e
     cd "$runs"
     cmp report.json repeat/report.json
+    test "$(printf '%s\n' */trace.json)" = "$(cd repeat && printf '%s\n' */trace.json)"
     for trace in */trace.json; do
         cmp "$trace" "repeat/$trace"
     done
 )
 ```
 
-只排查一个问题时，可以给单个模型指定独立输出目录，保留完整报告供回放使用。
+<details>
+<summary>单模型排查和 Tier 2 状态机加压</summary>
+
+单模型使用独立输出目录，完整回放需要同版全部配置和轨迹。
 
 ```sh
-uv run python tests/framework/formal/run.py --module EpochPause --output tests/framework/formal/.runs/epoch
-uv run pytest -q tests/framework/formal/test_progress.py --hypothesis-seed=20261226
+uv run python tests/framework/formal/run.py --module AcceptRing --output tests/framework/formal/.runs/one
+uv run pytest -q tests/framework/formal/test_async_spec.py --hypothesis-seed=20261226
+PYTHONPATH=engine:. uv run python -u - <<'PY'
+from hypothesis import settings
+from hypothesis.stateful import run_state_machine_as_test
+from tests.framework.formal.test_request_model import Lifecycle
+from tests.framework.formal.test_pool_model import JointMachine
+from tests.framework.formal.test_tree_model import TreeMachine
+from tests.framework.formal.test_radix_model import LedgerMachine
+from tests.framework.formal.test_worker_queue import QueueMachine
+from tests.framework.formal.test_upload_model import UploadMachine
+from tests.framework.formal.test_async_spec import OverlapMachine
+cfg = settings(max_examples=300, stateful_step_count=60, derandomize=True, deadline=None)
+for machine in (Lifecycle, JointMachine, TreeMachine, LedgerMachine, QueueMachine, UploadMachine, OverlapMachine):
+    print("START", machine.__name__, cfg.max_examples, cfg.stateful_step_count, cfg.derandomize)
+    run_state_machine_as_test(machine, settings=cfg)
+    print("PASS", machine.__name__)
+PY
 ```
 
-完整回放需要同一版本的全部配置和轨迹。[回放工具](replay.py) 核对配置、模型和轨迹，遇到显式回边再走一圈。[异常测试](test_checker_failures.py) 覆盖超时、语法错误、旧输出、错误性质、缺失时序检查和无效回边。单个 TLC 用例默认超时 180 秒，安全性反例要求退出码 12 和指定不变量。TLC 1.7.4 报告时序违反时不列性质名，因此每个活性变体只启用一个目标，要求退出码 13 和回边或停滞证据。
+</details>
+
+[回放工具](replay.py) 核对配置、模型和轨迹，遇到显式回边再走一圈。[异常测试](test_checker_failures.py) 覆盖超时、语法错误、旧输出、错误性质、缺失时序检查和无效回边。单个 TLC 用例默认超时 180 秒，安全性反例要求退出码 12 和指定不变量。TLC 1.7.4 报告时序违反时不列性质名，因此每个活性变体只启用一个目标，要求退出码 13 和回边或停滞证据。
 
 [CI](../../../.github/workflows/ci.yml) 并行运行独立的 `formal` 作业。推送和范围未知时运行，PR 涉及 `engine/`、`tests/framework/`、`pyproject.toml`、`uv.lock` 或 `.github/` 时也运行。
 
-## 模型与检查范围
+## Tier 2 数据面与服务的模型和实现证据
+
+每个模型有一个含活性性质的正常配置。下表的状态数来自正常配置，最后一列链接到相应的 Python 检查。
+
+| 模型 | 不同状态 | 变体 | 见证 | 活性性质 | 验证重点 | 实现证据 |
+|---|---:|---:|---:|---|---|---|
+| [Flights](models/Flights.tla) | 131 | 6 | 4 | `Drained` | 双 rank、两步在途。计划流或结果流先换代时都等幸存写入者，按序退休。 | [断开点与同轮缓冲答复](test_flights.py) |
+| [Recovery](models/Recovery.tla) | 28 | 8 | 3 | `Repair` | 故障时终止请求并保留未确认写入，新身份接管后发全量计划。 | [五类故障与迟到回复](test_recovery.py) |
+| [Domains](models/Domains.tla) | 29 | 5 | 4 | `Settles` | 两域可以同用本地行号 0。拒绝只影响相关域，跨域结果按实际执行记账。 | [局部拒绝和晚到样本](test_domains_model.py) |
+| [Requests](models/Requests.tla) | 1,984 | 10 | 6 | `Reclaimed` | 单行、两步、草稿宽度 3。取消、停止、长度上限与回收交错。 | [逐 token 对照可见输出与已计算长度](test_request_model.py) |
+| [MatchMemo](models/MatchMemo.tla) | 130 | 3 | 2 | `Reused` | 两域跨请求复用 ID 时，比对树分裂、插入、驱逐后的缓存命中。 | [将记忆结果与新查询对照](test_domains_model.py) |
+| [Pool](models/Pool.tla) | 15 | 4 | 3 | `Returned` | 两次准入共享一份容量，步号 3、5 可倒序完成，旧写入者退出前保留页。 | [检查不同状态池的独占与回滚](test_pool_model.py) |
+| [CapacityGate](models/CapacityGate.tla) | 366 | 8 | 5 | `Resumed` | 三种排空模式、两个 rank。等待缓存传输，收齐同代有效容量后再规划。 | [注入迟到、缺项和扩容报告](test_recovery.py) |
+| [Rebase](models/Rebase.tla) | 13 | 6 | 4 | `Completes` | 新 worker 收到引用旧前缀的全量计划，丢弃旧样本，从位置 0 重试。 | [核对两次计划的位置和复制源](test_pipeline.py) |
+| [Buckets](models/Buckets.tla) | 60 | 4 | 3 | `Sent` | 两域四个 rank，空步也收到计划，行数和草稿宽度按域传递。 | [枚举 30 种域宽和投机组合](test_domains_model.py) |
+| [Tracking](models/Tracking.tla) | 520 | 3 | 3 | `Retired` | 两个槽、网格 4、草稿宽度 2 至 4。检查连续跨界和最后可用的检查点。 | [比较两个物理槽和回退位置](test_tracking.py) |
+| [PrefixLeases](models/PrefixLeases.tla) | 305 | 8 | 4 | `Clears` | 两段前缀，分别计算路径锁与节点状态锁。最后一个读者离开后才可清空。 | [逐页和逐槽标记内容，重算租约](test_radix_model.py) |
+| [WorkerQueue](models/WorkerQueue.tla) | 939 | 6 | 4 | `Quiesced` | 深度 2，设备可乱序完成。回包按序，容量重报与暂停同步相互独立。 | [逐条释放发送额度](test_worker_queue.py) |
+| [BatchDelta](models/BatchDelta.tla) | 47 | 5 | 3 | `Done` | 区分 CPU 行、设备页表和上次 token，半写后要求全量修复。 | [对照逐页展开和填充行](test_batch_model.py) |
+| [CommGroups](models/CommGroups.tla) | 26 | 4 | 3 | `Settled` | 组预热、发布、缩容、撤回和释放的顺序。 | [向首次集合通信注入异常](test_worker_queue.py) |
+| [UploadSlots](models/UploadSlots.tla) | 193 | 7 | 5 | `Settles` | 跟踪一个槽跨回绕和扩容的复制、消费事件，隔离完成状态未知的环。 | [控制事件顺序及失败位置](test_upload_model.py) |
+| [ReplayTicket](models/ReplayTicket.tla) | 93 | 6 | 5 | `Finish` | 四次准备或消费，核对依赖、对象身份、单次复用和失败后的失效。 | [穿插空步、查找、草稿调用与输出异常](test_plan_model.py) |
+| [DirtyTail](models/DirtyTail.tla) | 487 | 4 | 3 | `Done` | 四行双缓冲、三次尝试。部分写入后缩批仍要清尾，成功后收紧范围。 | [核对同址跳过、复制与清零宽度](test_plan_model.py) |
+| [SpecBounds](models/SpecBounds.tla) | 1,123 | 8 | 5 | `Published` | 一行、至多三步在途，每步接受 1 至 3 个 token。最大验证位置须同时落在已挂载页和上下文内。 | [枚举可能起点，检查重算与替换](test_async_spec.py) |
+| [AcceptRing](models/AcceptRing.tla) | 180 | 5 | 3 | `Complete` | 四槽、六次提交。中间步被替换后，比较队首与下一槽，核对所有仍在用的槽。 | [按事件身份检查物理槽和 FIFO 结算](test_async_spec.py) |
+| [HttpGate](models/HttpGate.tla) | 104 | 6 | 4 | `Drains` | 关门与登记两次读数可交错。发送确认后才可超时，断连后排空能结束。 | [ASGI 响应头、正文、超时和正常结束](test_http_model.py) |
+| [SendLock](models/SendLock.tla) | 10 | 4 | 3 | `Answered` | 请求写入和代号发布共用单次发送的锁。取消在写入前生效，或在写入后补发中止。 | [双线程控制写入与取消次序](test_http_model.py) |
+
+- [调度夹具](plane.py) 让真实 `Scheduler`、`RequestTable` 和账本交换二进制步记录。[流水线测试](test_pipeline.py) 接入 `WorkerLoop`，枚举两个 rank 各两步的 24 种完成顺序。[绑定测试](test_plane_bindings.py) 复核部署配置、步记录和服务接线。
+- [树模型](test_tree_model.py) 用未压缩路径对照分裂、锁和驱逐。[页表测试](test_batch_model.py) 在 CPU 上执行[页分配函数](../../../engine/worker/batch/page_assignment.py)的索引与掩码表达式。[录图准入](test_graph_admission.py) 驱动真实 `core.plan.Unit`，覆盖预算恰好相等、超出一字节、单行探测、回放失败、依赖过期和资源只关闭一次。
+- [异步解码](test_async_spec.py) 用 CPU 存储和可控事件驱动 `Speculative.decode`，比较设备位置、主机位置、跟踪索引和待结算长度。[前端夹具](serving.py) 保留流式解码器，控制发送回执。[服务绑定](test_serving_bindings.py) 检查公开字段、槽数、重试时复用编码和换代时机，并扫描热入口中的全设备同步、深拷贝和新建锁调用。
+
+## Tier 2 实现反例与修复
+
+只替换导入的 `engine/`，测试和依赖保持不变。以下 **28 个回归函数展开为 50 条定向用例，在 `0d49ff1` 上全部失败，在修复版上全部通过**。序号链接到回归函数，逗号分隔不同的 pytest 参数 ID。行号指向修复版。热路径影响按代码和调用检查记录，未做设备性能计时。
+
+| 反例与修复 | 位置（相对 `engine/`） | 热路径影响 | 回归与参数 |
+|---|---|---|---|
+| 一个 rank 失联时过早释放幸存者的写入页。只为失联者补拒绝答复，等其他 rank。 | [`core/sched/loop.py:631–635,645–649`](../../../engine/core/sched/loop.py#L631-L635) | 复用原 FIFO，去掉故障时的发件箱过滤。 | [1](test_flights.py#L60) `True-False` |
+| 同轮先读到缓存答复、再发现换代时跳过队首。让两步都走正常退休。 | [`core/sched/loop.py:631–635,645–649`](../../../engine/core/sched/loop.py#L631-L635) | 只改换代分支，不额外遍历在途队列。 | [2](test_flights.py#L107) `False` |
+| 新 worker 接受引用旧前缀的全量计划。标记该域失效，丢弃旧样本并从零重算。 | [`core/sched/loop.py:628–630,681–686`](../../../engine/core/sched/loop.py#L628-L630) | 仅换代或域失效时检查。 | [3](test_pipeline.py#L93) |
+| 准入失败后的重试混合了预填充和投机解码。两次决策统一优先处理提示。 | [`core/sched/loop.py:1236,1245,1254–1256`](../../../engine/core/sched/loop.py#L1236) | 在原校验循环记一位，仅混合时过滤。 | [4](test_pipeline.py#L123) |
+| 提示末行缺少下一步输入。需要采样的非投机行只接受一个 token。 | [`core/sched/loop.py:835–837`](../../../engine/core/sched/loop.py#L835-L837) | 沿用逐行检查，计数异常时才查投机集合。 | [5](test_pipeline.py#L152) `False-0` |
+| 新报告与上一代容量混算。提交时先清空各 rank 的报告。 | [`core/sched/drain.py:82–84`](../../../engine/core/sched/drain.py#L82-L84) | 只在提交时清理。 | [6](test_recovery.py#L122) |
+| 迟到的旧身份报告缩小当前域。安装容量前先核对身份。 | [`core/sched/loop.py:532–535`](../../../engine/core/sched/loop.py#L532-L535) | 将原有身份比较移到安装前。 | [7](test_recovery.py#L135) |
+| 刷新时无身份报告越过屏障。仅在刷新结束后兼容旧格式。 | [`core/sched/loop.py:534–535`](../../../engine/core/sched/loop.py#L534-L535) | 只在身份不匹配时判断空值。 | [8](test_recovery.py#L141) |
+| 无效容量也会放行规划。域容量安装成功后才清除剩余等待项。 | [`core/sched/loop.py:554–567`](../../../engine/core/sched/loop.py#L554-L567) | 仅处理容量报告，刷新时更新域集合。 | [9](test_recovery.py#L232) `False` |
+| 扩容过程中按旧容量拒绝新请求。刷新期间保留排队请求。 | [`core/sched/loop.py:942–944`](../../../engine/core/sched/loop.py#L942-L944) | 原长度检查将拒绝请求时多查一次集合。 | [10](test_recovery.py#L211) `False` |
+| 步 5 先于步 3 退休时提前归还页。水位之外再检查最早的在途写入。 | [`core/state/alloc/pool.py:186–192`](../../../engine/core/state/alloc/pool.py#L186-L192) | 每次回收取一次队首，在原释放循环内比较。 | [11](test_pool_model.py#L45) `True` |
+| 相邻验证步跨过两个边界，写进同一槽。若两倍草稿宽度超过网格，预留时就轮换槽。 | [`core/state/alloc/unit.py:186–187`](../../../engine/core/state/alloc/unit.py#L186-L187)、[`core/state/alloc/radix.py:473,696–697,765–770`](../../../engine/core/state/alloc/radix.py#L473) | 初始化时选策略，预留时按需翻转索引。 | [12](test_tracking.py#L67) |
+| 未跨界的一步让回退指针指向已覆盖内容。复用未写槽，只在换槽时保留旧检查点。 | [`core/state/alloc/radix.py:766–773,790–791`](../../../engine/core/state/alloc/radix.py#L766-L773) | 退休或撤销时只更新标量。 | [13](test_tracking.py#L82) |
+| 非正步号被当作新连接的容量确认。要求确实处于公告状态。 | [`core/worker/unit.py:233–234`](../../../engine/core/worker/unit.py#L233-L234) | 只在非正步号分支读标志。 | [14](test_worker_queue.py#L141) `0` |
+| 页表上传半写后继续接受增量。正常步、空步均从应用增量开始进入异常处理。 | [`executors/pytorch/unit.py:292–301,308–317`](../../../engine/executors/pytorch/unit.py#L292-L301) | 沿用已有异常处理，成功路径无额外复制。 | [15](test_worker_queue.py#L172) `False-False, False-True` |
+| 空步替换投机行失败后沿用旧批次。失败即标记需要全量重同步。 | [`executors/pytorch/unit.py:308–317`](../../../engine/executors/pytorch/unit.py#L308-L317) | 仅失败时失效。 | [16](test_worker_queue.py#L199) |
+| 给一种状态分配槽时丢失其他跟踪种类。仅为新种类扩展表。 | [`worker/batch/unit.py:793–795`](../../../engine/worker/batch/unit.py#L793-L795) | 已存在的槽表跳过重新准备。 | [17](test_batch_model.py#L121) |
+| 通信组预热异常后遗留未发布句柄。失败时销毁新设备组并抛回异常。 | [`worker/comm/unit.py:151–156`](../../../engine/worker/comm/unit.py#L151-L156) | 只在建组失败时释放。 | [18](test_worker_queue.py#L226) |
+| 空步、查找或其他准备覆盖了验证布局，草稿扩展仍复用它。在入口撤销或消费旧凭据。 | [`core/plan/unit.py:173,192,203,263–264,327,343`](../../../engine/core/plan/unit.py#L173) | 清空已有引用，不增加后端准备或设备操作。 | [19](test_plan_model.py#L112) `idle, lookup, prefill, draft, chain, device, error` |
+| 预填充后穿插空步或设备草稿，仍复用旧布局。同步清除预填充凭据。 | [`core/plan/unit.py:173,327,343`](../../../engine/core/plan/unit.py#L173) | 与验证凭据一起失效，仅在复用失效时重做准备。 | [20](test_plan_model.py#L162) `idle, chain, device` |
+| 输出转换失败却发布扩展凭据。普通和设备验证均在转换成功后发布。 | [`core/plan/unit.py:244–247,376–378`](../../../engine/core/plan/unit.py#L244-L247) | 只调整赋值次序。 | [21](test_plan_model.py#L144) `False, True` |
+| 先写入输入，第二次复制失败，缩批后残留尾行。异常时将脏区上界恢复到整桶。 | [`core/plan/graph.py:226–237,252–269,391–402,417–433,647–654`](../../../engine/core/plan/graph.py#L226-L237) | 成功时保留同址跳过，只清缩小的区间。 | [22](test_plan_model.py#L319) `verify, verify_dev, draft, draft_dev, extend` |
+| 同址输入已改写，后端准备抛错。异常处理从准备阶段开始覆盖。 | [`core/plan/graph.py:226–237,252–269,391–402,417–433,551–563`](../../../engine/core/plan/graph.py#L226-L237) | 仅抛错时扩大下一次清理范围。 | [23](test_plan_model.py#L339) `verify, verify_dev, draft, draft_dev, chain` |
+| 设备后端拒绝准备时同址尾行仍脏。返回前重置脏区上界。 | [`core/plan/graph.py:254–261,419–424,553–558`](../../../engine/core/plan/graph.py#L254-L261) | 只在拒绝分支赋值。 | [24](test_plan_model.py#L355) `verify_dev, draft_dev, chain` |
+| 替换中间行后队列缩短，第五次写入会覆盖首个未读长度。下一槽仍归队首时走结算路径。 | [`executors/pytorch/spec.py:355–361`](../../../engine/executors/pytorch/spec.py#L355-L361) | 比较现有事件的对象身份，常数时间，无新增事件查询或同步调用。 | [25](test_async_spec.py#L216) |
+| 请求从准入计数转入状态表时被漏算。先读进入数，再读状态表长度。 | [`frontend/http/api.py:119–121`](../../../engine/frontend/http/api.py#L119-L121) | 交换两次读取次序，不加锁。 | [26](test_http_model.py#L30) |
+| 发送尚未确认时就超时中止。收到调度器代号后才允许看门狗终止请求。 | [`frontend/http/api.py:152–157`](../../../engine/frontend/http/api.py#L152-L157) | 后台扫描仅对超时项检查代号。 | [27](test_http_model.py#L115) |
+| 响应头或正文写出时断连，生成器可能未启动或停在产出点。响应退出时兜底中止并清表。 | [`frontend/http/api.py:376–385,393–404,440–441`](../../../engine/frontend/http/api.py#L376-L385) | 仅在流退出时检查归属，每个 token 的发送路径不变。 | [28](test_http_model.py#L150) `headers, body, legacy` |
+
+公开实现已经在部分行被替换后重算边界，并对空的 `next_tokens` 使用采样结果。这两项由[解码测试](test_async_spec.py)覆盖。传输层的 `_Send` 已在同一把锁内完成写入和代号发布。三处均保留原行为。
+
+<details>
+<summary>以四槽回绕为例复现差分</summary>
+
+在含基线提交的仓库根目录运行。第一次 pytest 应在下一槽仍有读者时报告一次断言失败，第二次应通过。替换用例名和参数即可检查表中其他行。
+
+```sh
+(
+    set -e
+    mkdir -p tests/framework/formal/.runs
+    base=$(mktemp -d tests/framework/formal/.runs/base.XXXXXX)
+    trap 'rm -rf "$base"' EXIT
+    git archive 0d49ff1 engine | tar -x -C "$base"
+    case_id=tests/framework/formal/test_async_spec.py::test_superseded_middle_slots_cannot_hide_a_live_reader
+    status=0
+    uv run pytest -q -o "pythonpath=$base/engine ." "$case_id" || status=$?
+    test "$status" -eq 1
+    uv run pytest -q "$case_id"
+)
+```
+
+</details>
+
+## Tier 1 模型与检查范围
 
 每行汇总一个模型的正常状态和两类对照用例。活性列为“—”的模型专查安全性。
 
@@ -101,11 +216,11 @@ uv run pytest -q tests/framework/formal/test_progress.py --hypothesis-seed=20261
 | [VirtualMapping](models/VirtualMapping.tla) | 1 | 525 | 4 | 3 | `Done` | 六字节保留区，按对齐前缀映射，重叠视图共享物理存储 |
 | [ArtifactBuild](models/ArtifactBuild.tla) | 1 | 40 | 6 | 3 | `Available` | 两个构建者共享一个键，崩溃后清理私有目录，原子发布后才加载 |
 
-## 从模型到实现
+## Tier 1 实现证据
 
 | 实现检查 | 具体证据 |
 |---|---|
-| [协议绑定](test_bindings.py) | 比对 35 个模型、运行配置、完整报告和模型副本。核对变更、进程和控制接口的消息名、版本、字段，以及共享内存头偏移、帧格式、对齐、数据类型宽度和资源关闭顺序。 |
+| [协议绑定](test_bindings.py) | 比对全部 56 个模型、运行配置、完整报告和模型副本。核对变更、进程和控制接口的消息名、版本、字段，以及共享内存头偏移、帧格式、对齐、数据类型宽度和资源关闭顺序。 |
 | [规划器与清单](test_planning.py) | 三个单元的六条有向边各取缺失、必需或可选，共 729 种组合。用存在合法加载排列判定可加载性，用全部子集的交和并检查最小重载集及最大安全预加载集。 |
 | [参与者](test_trace_replay.py)、[连续事务](test_sequential_transactions.py)、[协调者](test_coordinator_contract.py) | 按消息比较阶段、身份、暂停标志和单元的实际值。见证要求一致，错误轨迹要求实现偏离并满足独立断言。向 RPC 边界注入旧回执、乱序消息和丢失确认。 |
 | [租约与排空](test_protocol_replay.py)、[进展](test_progress.py) | 驱动真实前端门、调度排空动作和租约到期处理。两个节点代理启动一个调度进程和两个 worker。旧进程完成第 7 步，替换进程保持空闲，检查提交和撤回后紧接着的第二次变更。 |
@@ -116,9 +231,9 @@ uv run pytest -q tests/framework/formal/test_progress.py --hypothesis-seed=20261
 | [内核链接](test_kernel_links.py)、[权重](test_weight_model.py)、[容量](test_holder_model.py) | 枚举四个实现的 24 种注册顺序，分别检查固定和自动选择。用真实 safetensors 验证半写撤回后的内容、地址和计数，枚举可行容量对照分配结果。 |
 | [停止串](test_text_stream.py)、[平台](test_platform_model.py)、[构建](test_artifact_model.py) | 对照整串解码检查跨块、逐字节 UTF-8 的输出。对比模拟平台和 CPU 张量的地址边界，向捕获器逐点注入异常。四个并发调用者共用文件锁，编译器生成真实头文件依赖。 |
 
-五个状态机分别为 `ConfigMachine`、`QueueModel`、`Budget`、`RingMachine` 和 `Reconcile`。它们依次检查配置可见性、排队顺序、容量预算、环形缓冲区和权重布局变化。
+Tier 1 的五个状态机分别为 `ConfigMachine`、`QueueModel`、`Budget`、`RingMachine` 和 `Reconcile`。它们依次检查配置可见性、排队顺序、容量预算、环形缓冲区和权重布局变化。
 
-## 实现反例与修复
+## Tier 1 实现反例与修复
 
 对每行选一条定向用例，在同一 Linux 环境中分别加载公开基线 `92223f6` 和修复后的 `engine/`。**35 条用例在基线全部失败，修复后全部通过。** 表中序号链接到回归函数，方括号给出本次选取的 pytest 参数，源码行号取自修复版。变体统计单独计算，部分实现问题由边界枚举或故障注入发现。
 
@@ -131,7 +246,7 @@ uv run pytest -q tests/framework/formal/test_progress.py --hypothesis-seed=20261
 | [必需服务相互等待](../../../doc/framework-bugs/2026-12-26-mandatory-service-cycle.md) | 按必需边检查拓扑顺序，可选边允许回退 | [`core/manifest/checks.py:145,161–176`](../../../engine/core/manifest/checks.py#L145) | [3](test_planning.py#L31) |
 | [修改共享扩展却漏掉重启](../../../doc/framework-bugs/2026-12-26-native-declaration.md) | 将带 ABI 后缀的文件路径映射成导入名，统一检查、规划和运行时判定 | [`core/common/manifest.py:44–49`](../../../engine/core/common/manifest.py#L44-L49)、[`core/manifest/checks.py:260–273`](../../../engine/core/manifest/checks.py#L260-L273)、[`core/deps/planner.py:292–304`](../../../engine/core/deps/planner.py#L292-L304)、[`unit/runtime/runtime.py:736–749`](../../../engine/unit/runtime/runtime.py#L736-L749) | [4](test_planning.py#L96) `[False]` |
 | [故障与内部变更交替使普通请求饥饿](../../../doc/framework-bugs/2026-12-26-fault-starves-apply.md) | 处理故障时保留已用的插队次数 | [`core/change/queue.py:58–80`](../../../engine/core/change/queue.py#L58-L80) | [5](test_progress.py#L82) `[mutant-ResetCredit]` |
-| [提前到达的暂停越过排空](../../../doc/framework-bugs/2026-12-26-early-pause.md) | 必需排空完成前拒绝暂停，保留原排空回复 | [`core/change/participant.py:560–561`](../../../engine/core/change/participant.py#L560-L561) | [6](test_protocol_replay.py#L162) `[True]` |
+| [提前到达的暂停越过排空](../../../doc/framework-bugs/2026-12-26-early-pause.md) | 必需排空完成前拒绝暂停，保留原排空回复 | [`core/change/participant.py:560–561`](../../../engine/core/change/participant.py#L560-L561) | [6](test_protocol_replay.py#L163) `[True]` |
 | [旧回执推动新事务提交](../../../doc/framework-bugs/2026-12-26-stale-phase-receipt.md) | 核对排空、暂停和执行回执的类型及事务号 | [`core/change/coordinator.py:461–467`](../../../engine/core/change/coordinator.py#L461-L467) | [7](test_coordinator_contract.py#L23) `[Execute]` |
 | [提交钩子失败后旧撤回解除隔离](../../../doc/framework-bugs/2026-12-26-failed-commit-abort.md) | 已隔离的事务继续拒绝撤回 | [`core/change/participant.py:750–751`](../../../engine/core/change/participant.py#L750-L751) | [8](test_trace_replay.py#L62) `[mutant-UndoCommit]` |
 | [扩容时新旧成员互等](../../../doc/framework-bugs/2026-12-26-split-rank-start.md) | 把同一角色的重启和新增成员放在同一批启动 | [`core/change/coordinator.py:672–682`](../../../engine/core/change/coordinator.py#L672-L682) | [9](test_waves.py#L131) `[1-2]` |
@@ -140,7 +255,7 @@ uv run pytest -q tests/framework/formal/test_progress.py --hypothesis-seed=20261
 | [旧撤回清空新事务记录](../../../doc/framework-bugs/2026-12-26-late-control-abort.md) | 核对事务号后才清除本地准备记录 | [`core/control/host.py:400–407`](../../../engine/core/control/host.py#L400-L407) | [12](test_control_plane.py#L36) `[late]` |
 | [启动超时覆盖已检入状态](../../../doc/framework-bugs/2026-12-26-spawn-timeout-race.md) | 仅等待启动的记录转为失联，保留同代检入与退出证据 | [`core/supervisor/supervisor.py:405–415`](../../../engine/core/supervisor/supervisor.py#L405-L415) | [13](test_process_rpc.py#L29) `[mutant-ClobberCheckIn]` |
 | [向失联主机发起启动](../../../doc/framework-bugs/2026-12-26-spawn-lost-host.md) | 重新注册前拒绝启动 | [`core/supervisor/supervisor.py:397–402`](../../../engine/core/supervisor/supervisor.py#L397-L402) | [14](test_process_rpc.py#L29) `[mutant-LostHost]` |
-| [停止超时丢失退出证据或永久等待](../../../doc/framework-bugs/2026-12-26-stop-timeout-race.md) | 承认同代退出报告和心跳，缺少证据时标记失联并唤醒等待者 | [`core/supervisor/supervisor.py:206–211,441–447`](../../../engine/core/supervisor/supervisor.py#L206-L211) | [15](test_process_rpc.py#L118) `[heartbeat]` |
+| [停止超时丢失退出证据或永久等待](../../../doc/framework-bugs/2026-12-26-stop-timeout-race.md) | 承认同代退出报告和心跳，缺少证据时标记失联并唤醒等待者 | [`core/supervisor/supervisor.py:206–211,441–447`](../../../engine/core/supervisor/supervisor.py#L441-L447) | [15](test_process_rpc.py#L118) `[heartbeat]` |
 | [停止先于同代启动到达](../../../doc/framework-bugs/2026-12-26-stop-before-spawn.md) | 将尚未见过的代号报告为未知，避免误确认停止 | [`core/nodeagent/agent.py:365–371`](../../../engine/core/nodeagent/agent.py#L365-L371) | [16](test_process_rpc.py#L29) `[mutant-FutureIsStale]` |
 | [启动期间快照被回收](../../../doc/framework-bugs/2026-12-26-prune-spawning.md) | 从异步创建前到进程登记时按运行目录保留引用 | [`core/nodeagent/agent.py:162,302,336–350`](../../../engine/core/nodeagent/agent.py#L162) | [17](test_storage.py#L35) |
 | [分片预加载撤回后残留读取记录](../../../doc/framework-bugs/2026-12-26-staged-plan-reads.md) | 移除退出实例的计划读取记录，保留其他实例的依赖 | [`core/context/config.py:318–326`](../../../engine/core/context/config.py#L318-L326) | [18](test_unit_lifecycle.py#L130) `[2]` |
@@ -169,4 +284,5 @@ uv run pytest -q tests/framework/formal/test_progress.py --hypothesis-seed=20261
 - TLC 穷举表中给定的有限域。运行器关闭通用死锁检查，以显式时序性质检查进展。隔离、失败和要求恢复可以是协议允许的终态。Python 回放连接选定轨迹和可观测状态，其他性质由独立测试检查。
 - 活性依赖各模型的公平性条件。例如普通变更要反复获得非故障调度机会，已发出的步要能完成，决定持久化后反复查询最终要能得到匹配回复。参与者按协议行事，持久化成功，同一主机只有一个有效节点代理，旧端点的消息与新进程隔离。
 - `Mesh` 的原地保留分支使用显式测试计划，实际规划器在网格改变时替换成员。`Publication` 的硬链接分支替换了写入动作，实际发布使用复制。共享内存假设单写单读、对齐发布和 Linux 内核锁可用。
-- 图捕获与集体通信故障由可控替身注入。真实设备的内存序、通信库会合、算子数值精度以及服务延迟需要独立硬件实验。
+- 数据面假定每条流内有序，允许不同 rank 和不同流交错。队列深度、草稿宽度、页和槽的数量受各模型限制。接受长度模型假定每次成功验证至少前进一步。HTTP 模型把字段读取和状态发布分成独立动作，发送进展依赖重试后能够写入或到期。
+- CPU 测试通过可控事件、录图器和通信替身注入故障，验证调度、缓冲区内容和主机侧交接。热入口的 AST 检查只覆盖列出的直接调用。设备内存序、通信库会合、算子数值和端到端延迟仍需独立硬件实验。

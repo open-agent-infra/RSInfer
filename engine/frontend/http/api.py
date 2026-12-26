@@ -117,7 +117,8 @@ class FrontendManager:
         """Requests between the gate and ``states``: a change that closes the gate waits for them too."""
 
     def open_requests(self) -> int:
-        return len(self.states) + self.entering
+        # A submit publishes its state before leaving the gate. Read in handoff order.
+        return self.entering + len(self.states)
 
     def closed(self) -> bool:
         if self.built_paused and not self.paused():
@@ -149,7 +150,7 @@ class FrontendManager:
             now = time.monotonic()
             self._now_sec = int(time.time())
             for uid, state in list(self.states.items()):
-                if not state.finished and now - state.last_active >= limit:
+                if not state.finished and now - state.last_active >= limit and state.incarnation is not None:
                     state.finished = True
                     with suppress(Exception):
                         await self._send_abort(uid, state, "scheduler response timed out")
@@ -373,11 +374,15 @@ class FrontendManager:
                 yield self.sse(chunk)
             yield b"data: [DONE]\n\n"
         finally:
-            try:
-                with anyio.CancelScope(shield=True):
-                    await self.abort_user(uid)
-            finally:
-                self.forget(uid)
+            if uid in self.states:
+                await self._finish_stream(uid)
+
+    async def _finish_stream(self, uid: int) -> None:
+        try:
+            with anyio.CancelScope(shield=True):
+                await self.abort_user(uid)
+        finally:
+            self.forget(uid)
 
     @staticmethod
     def sse(value: dict[str, Any]) -> bytes:
@@ -385,6 +390,19 @@ class FrontendManager:
 
 
 def create_app(manager: FrontendManager) -> FastAPI:
+    class CompletionStream(StreamingResponse):
+        def __init__(self, uid: int, chat: bool, headers: dict[str, str]) -> None:
+            super().__init__(manager.stream_completions(uid, chat), media_type="text/event-stream", headers=headers)
+            self.uid = uid
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                # Sending headers or a yielded chunk can fail outside the generator.
+                if self.uid in manager.states:
+                    await manager._finish_stream(self.uid)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         try:
@@ -420,8 +438,7 @@ def create_app(manager: FrontendManager) -> FastAPI:
         uid = await manager.submit(req, chat=chat)
         headers = {"x-engine-identity": manager.states[uid].identity, "x-request-id": str(uid)}
         if req.stream:
-            return StreamingResponse(manager.stream_completions(uid, chat), media_type="text/event-stream",
-                                     headers=headers)
+            return CompletionStream(uid, chat, headers)
 
         async def collect() -> tuple[str, UserReply]:
             chunks: list[str] = []

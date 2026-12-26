@@ -79,6 +79,7 @@ class Drain:
         hold may be gone or stale too (another kernel, weights read again or refit): the prefix
         cache goes, as SGLang flushes it when the weights change."""
         self._open()
+        self.loop.capacity.clear()
         self.loop.capacity_wanted = set(range(len(self.loop.results)))
         self.loop.flush_ledgers()
 

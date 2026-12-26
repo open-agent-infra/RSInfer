@@ -30,10 +30,7 @@ def _unwrap(obj: Any) -> Any:
     return provision_of(obj).target() if isinstance(obj, ServiceProxy) else obj
 
 DEFAULT_MAX_BUCKET = 64
-"""Without ``plan.graph_buckets``, the largest bucket; larger steps run eagerly. On a SM100 with
-the 64-layer model, steps of 16 to 64 rows that ran eagerly were 2.7 to 3.3 times slower than
-replayed ones, and the buckets up to 64 kept 140 MiB more than those up to 8 (review of #51,
-doc/evaluations/real-kernels-fused.md)."""
+"""Largest default decode bucket. Larger batches run eagerly."""
 
 FIXED_EXTENT_MAX_BUCKET = 8
 """The same while a captured step runs a solution made for captured steps only (``CAPTURE``): a
@@ -226,13 +223,18 @@ class VerifyGraphPlan:
         n = len(view.rows)
         if view.draft_tokens != self.steps or not 0 < n <= self.size:
             raise ValueError(f"a verify graph runs {self.steps} tokens a row, at most its bucket of {self.size} rows")
-        for backend in self.backends:
-            backend.prepare(batch, view, PlanKey("decode", self.size))
-        tokens = n * self.steps
-        if input_ids.data_ptr() != self.inputs.data_ptr() or not input_ids.is_contiguous():
-            self.inputs[:tokens].copy_(input_ids)
-        if positions.data_ptr() != self.positions.data_ptr() or not positions.is_contiguous():
-            self.positions[:tokens].copy_(positions)
+        # Inputs may already alias the fixed buffers when preparation fails.
+        try:
+            for backend in self.backends:
+                backend.prepare(batch, view, PlanKey("decode", self.size))
+            tokens = n * self.steps
+            if input_ids.data_ptr() != self.inputs.data_ptr() or not input_ids.is_contiguous():
+                self.inputs[:tokens].copy_(input_ids)
+            if positions.data_ptr() != self.positions.data_ptr() or not positions.is_contiguous():
+                self.positions[:tokens].copy_(positions)
+        except BaseException:
+            self._dirty_tokens = self.size * self.steps
+            raise
         if tokens < self._dirty_tokens:
             self.inputs[tokens:self._dirty_tokens].zero_()
             self.positions[tokens:self._dirty_tokens].zero_()
@@ -247,18 +249,24 @@ class VerifyGraphPlan:
         n = len(rids)
         if not 0 < n <= self.size:
             raise ValueError(f"a verify graph runs {self.steps} tokens a row, at most its bucket of {self.size} rows")
-        for backend in self.backends:
-            if not isinstance(_unwrap(backend), DevSpecBackend):
-                return None
-            if not cast(DevSpecBackend, backend).prepare_verify_graph_dev(
-                batch, self.size, self.steps, rids, idx_dev, start_dev, start_lb
-            ):
-                return None
-        tokens = n * self.steps
-        if input_ids.data_ptr() != self.inputs.data_ptr() or not input_ids.is_contiguous():
-            self.inputs[:tokens].copy_(input_ids)
-        if positions.data_ptr() != self.positions.data_ptr() or not positions.is_contiguous():
-            self.positions[:tokens].copy_(positions)
+        try:
+            for backend in self.backends:
+                if not isinstance(_unwrap(backend), DevSpecBackend):
+                    self._dirty_tokens = self.size * self.steps
+                    return None
+                if not cast(DevSpecBackend, backend).prepare_verify_graph_dev(
+                    batch, self.size, self.steps, rids, idx_dev, start_dev, start_lb
+                ):
+                    self._dirty_tokens = self.size * self.steps
+                    return None
+            tokens = n * self.steps
+            if input_ids.data_ptr() != self.inputs.data_ptr() or not input_ids.is_contiguous():
+                self.inputs[:tokens].copy_(input_ids)
+            if positions.data_ptr() != self.positions.data_ptr() or not positions.is_contiguous():
+                self.positions[:tokens].copy_(positions)
+        except BaseException:
+            self._dirty_tokens = self.size * self.steps
+            raise
         if tokens < self._dirty_tokens:
             self.inputs[tokens:self._dirty_tokens].zero_()
             self.positions[tokens:self._dirty_tokens].zero_()
@@ -380,14 +388,18 @@ class DraftGraphPlan:
         if view.phase != "decode" or view.draft_tokens or not 0 < n <= self.size \
                 or any(t != 1 for t in view.num_tokens.values()):
             raise ValueError(f"a draft graph runs one token per row, at most its bucket of {self.size} rows")
-        for backend in self.backends:
-            backend.prepare(batch, view, PlanKey("decode", self.size))
-        if input_ids.data_ptr() != self.inputs.data_ptr() or not input_ids.is_contiguous():
-            self.inputs[:n].copy_(input_ids)
-        if positions.data_ptr() != self.positions.data_ptr() or not positions.is_contiguous():
-            self.positions[:n].copy_(positions)
-        if hidden.data_ptr() != self.hidden.data_ptr() or not hidden.is_contiguous():
-            self.hidden[:n].copy_(hidden)
+        try:
+            for backend in self.backends:
+                backend.prepare(batch, view, PlanKey("decode", self.size))
+            if input_ids.data_ptr() != self.inputs.data_ptr() or not input_ids.is_contiguous():
+                self.inputs[:n].copy_(input_ids)
+            if positions.data_ptr() != self.positions.data_ptr() or not positions.is_contiguous():
+                self.positions[:n].copy_(positions)
+            if hidden.data_ptr() != self.hidden.data_ptr() or not hidden.is_contiguous():
+                self.hidden[:n].copy_(hidden)
+        except BaseException:
+            self._dirty_from = self.size
+            raise
         if n < self._dirty_from:
             self.inputs[n:self._dirty_from].zero_()
             self.positions[n:self._dirty_from].zero_()
@@ -402,17 +414,23 @@ class DraftGraphPlan:
                 positions: Tensor, hidden: Tensor) -> tuple[Tensor, Tensor] | None:
         if not 0 < n <= self.size:
             raise ValueError(f"a draft graph runs one token per row, at most its bucket of {self.size} rows")
-        for backend in self.backends:
-            if not isinstance(_unwrap(backend), DevDraftBackend):
-                return None
-            if not cast(DevDraftBackend, backend).prepare_draft_graph_dev(batch, self.size, idx_dev, positions):
-                return None
-        if input_ids.data_ptr() != self.inputs.data_ptr() or not input_ids.is_contiguous():
-            self.inputs[:n].copy_(input_ids)
-        if positions.data_ptr() != self.positions.data_ptr() or not positions.is_contiguous():
-            self.positions[:n].copy_(positions)
-        if hidden.data_ptr() != self.hidden.data_ptr() or not hidden.is_contiguous():
-            self.hidden[:n].copy_(hidden)
+        try:
+            for backend in self.backends:
+                if not isinstance(_unwrap(backend), DevDraftBackend):
+                    self._dirty_from = self.size
+                    return None
+                if not cast(DevDraftBackend, backend).prepare_draft_graph_dev(batch, self.size, idx_dev, positions):
+                    self._dirty_from = self.size
+                    return None
+            if input_ids.data_ptr() != self.inputs.data_ptr() or not input_ids.is_contiguous():
+                self.inputs[:n].copy_(input_ids)
+            if positions.data_ptr() != self.positions.data_ptr() or not positions.is_contiguous():
+                self.positions[:n].copy_(positions)
+            if hidden.data_ptr() != self.hidden.data_ptr() or not hidden.is_contiguous():
+                self.hidden[:n].copy_(hidden)
+        except BaseException:
+            self._dirty_from = self.size
+            raise
         if n < self._dirty_from:
             self.inputs[n:self._dirty_from].zero_()
             self.positions[n:self._dirty_from].zero_()
@@ -530,13 +548,19 @@ class DraftChainGraphPlan:
     def run_dev(self, batch: PersistentBatch, n: int, idx_dev: Tensor, start_dev: Tensor) -> Tensor | None:
         if not 0 < n <= self.size:
             raise ValueError(f"a draft chain graph runs at most its bucket of {self.size} rows")
-        for backend in self.backends:
-            if not isinstance(_unwrap(backend), DraftChainBackend):
-                return None
-            if not cast(DraftChainBackend, backend).prepare_draft_chain_dev(batch, self.size, idx_dev):
-                return None
-        if start_dev.data_ptr() != self.starts.data_ptr() or not start_dev.is_contiguous():
-            self.starts[:n].copy_(start_dev)
+        try:
+            for backend in self.backends:
+                if not isinstance(_unwrap(backend), DraftChainBackend):
+                    self._dirty_from = self.size
+                    return None
+                if not cast(DraftChainBackend, backend).prepare_draft_chain_dev(batch, self.size, idx_dev):
+                    self._dirty_from = self.size
+                    return None
+            if start_dev.data_ptr() != self.starts.data_ptr() or not start_dev.is_contiguous():
+                self.starts[:n].copy_(start_dev)
+        except BaseException:
+            self._dirty_from = self.size
+            raise
         if n < self._dirty_from:
             self.starts[n:self._dirty_from].zero_()
         self._dirty_from = n
@@ -620,10 +644,14 @@ class DraftExtendGraphPlan:
         if not 0 < n <= self.verify.size:
             raise ValueError(f"a draft extend graph runs {steps} tokens a row, at most {self.verify.size} rows")
         tokens = n * steps
-        if input_ids.data_ptr() != self.inputs.data_ptr() or not input_ids.is_contiguous():
-            self.inputs[:tokens].copy_(input_ids)
-        if last_index.data_ptr() != self.last_index.data_ptr() or not last_index.is_contiguous():
-            self.last_index[:n].copy_(last_index)
+        try:
+            if input_ids.data_ptr() != self.inputs.data_ptr() or not input_ids.is_contiguous():
+                self.inputs[:tokens].copy_(input_ids)
+            if last_index.data_ptr() != self.last_index.data_ptr() or not last_index.is_contiguous():
+                self.last_index[:n].copy_(last_index)
+        except BaseException:
+            self._dirty_from = self.verify.size
+            raise
         if n < self._dirty_from:
             self.inputs[tokens:self._dirty_from * steps].zero_()
             self.last_index[n:self._dirty_from].copy_(self.first[n:self._dirty_from])
