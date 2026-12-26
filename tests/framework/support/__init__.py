@@ -40,7 +40,7 @@ class LeaseOwner:
         return value
 
     def retire(self, name: str, close: Callable[[], None], kind: Any) -> None:
-        self.retain(name, object(), lambda: close, lambda fn: fn(), kind=kind)
+        self.cleanup.append(self.resources.retire(self.owner, name, close, kind))
 
     def close(self) -> None:
         self.resources.begin(1)

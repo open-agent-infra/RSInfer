@@ -221,9 +221,11 @@ class UnitRuntime:
             self.resources.begin(0)
             result = self._reload(plan, values or {}, collective)
             try:
-                self.resources.finish(0)
+                if not self.resources.failed:
+                    self.resources.finish(0)
             except Exception as exc:
-                return Failed([self._diag("release", str(exc), code=ESCALATE_PROCESS)])
+                err = self._diag("release", str(exc), code=ESCALATE_PROCESS)
+                return Failed([*(result.diagnostics if isinstance(result, Failed) else ()), err])
             finally:
                 self.reclaim_memory()
             return result
@@ -271,8 +273,8 @@ class UnitRuntime:
     def discard_staged(self) -> Result[None]:
         """Abort of a prepared change: remove staged units and their code."""
         with self._operation():
-            self._discard_staged()
-            return Ok(None)
+            errors = self._discard_staged()
+            return Failed(errors) if errors else Ok(None)
 
     def unload_all(self) -> Result[None]:
         """Process stop: unload every unit, users first."""
@@ -819,6 +821,8 @@ class UnitRuntime:
             self._fault("after_unload")
             mods = self._purge_modules(accepted)
             if targets:
+                if (err := self._release_retired("rollback")) is not None:
+                    return Failed([err])
                 self.reclaim_memory()
             self._fault("after_purge")
             paths = self._switch_root(plan.new_code_root)
@@ -895,6 +899,8 @@ class UnitRuntime:
         if paths is not None:
             self._restore_paths(paths)
         importlib.invalidate_caches()
+        if (err := self._release_retired("rollback")) is not None:
+            return [err]
         self.reclaim_memory()
         self.config.restore_entries(config_before)
         for uid in [u for u in self._slots if u not in before]:
@@ -921,6 +927,13 @@ class UnitRuntime:
             f"{u} is {self._slots[u].state}" + (f": {self._slots[u].error}" if self._slots[u].error else
                                                  f", waiting for {self._missing(self._slots[u])}")
             for u in lost), code=ESCALATE_PROCESS, hint="restart the process")]
+
+    def _release_retired(self, phase: str) -> Diagnostic | None:
+        try:
+            self.resources.release_retired(staged={s.id for s in self._slots.values() if s.staged})
+        except Exception as exc:
+            return self._diag(phase, str(exc), code=ESCALATE_PROCESS, hint="restart the process")
+        return None
 
     def reclaim_memory(self) -> None:
         """Collect dropped unit instances and return cached device blocks to the runtime."""
@@ -1087,7 +1100,7 @@ class UnitRuntime:
             self._slots[spec.id] = _Slot(spec, staged=True)
         errors += self._check_reads(units)
         if errors:
-            self._discard_staged()
+            errors += self._discard_staged()
             return Failed(errors)
         return Ok(None)
 
@@ -1095,12 +1108,12 @@ class UnitRuntime:
         """Every staged unit is active, or none stays staged."""
         bad = [s for s in self._slots.values() if s.staged and s.state is not InstanceState.ACTIVE]
         if bad:
-            failure = Failed([
+            errors = [
                 diag(COMPONENT, "stage", s.error or f"is {s.state}", subject=s.id, code="unit.not_active")
                 for s in bad
-            ])
-            self._discard_staged()
-            return failure
+            ]
+            errors += self._discard_staged()
+            return Failed(errors)
         return Ok(None)
 
     def _stage_root(self, root: str) -> None:
@@ -1115,7 +1128,7 @@ class UnitRuntime:
         self._staged_root = root
         importlib.invalidate_caches()
 
-    def _discard_staged(self) -> None:
+    def _discard_staged(self) -> list[Diagnostic]:
         staged = [s for s in self._slots.values() if s.staged]
         staged_ids = {s.id for s in staged}
         for slot in self._unload_order(staged):
@@ -1138,6 +1151,11 @@ class UnitRuntime:
                 path[:] = [e for e in path if not (e == root or e.startswith(root + os.sep))]
             self._staged_root = None
             importlib.invalidate_caches()
+        if self.resources.failed:
+            return []
         if staged:
+            if (err := self._release_retired("release")) is not None:
+                return [err]
             self.reclaim_memory()
         self._settle()
+        return []

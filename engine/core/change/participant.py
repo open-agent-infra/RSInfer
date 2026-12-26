@@ -413,7 +413,8 @@ class Participant:
         except Exception as e:  # noqa: BLE001
             if c.prepare_reply is not None:
                 c.prepare_reply.resolve(e.failed if isinstance(e, StagingFailed) else self._fail("prepare", e))
-            self._rollback(c)
+            sticky = [d for d in e.failed.diagnostics if d.code == "escalate.restart_process"] if isinstance(e, StagingFailed) else ()
+            self._rollback(c, sticky)
             self._resume(c, rolled_back=True)
             return
         if not c.slicing:
@@ -423,14 +424,15 @@ class Participant:
                 c.prepare_reply.resolve(Ok(Prepared(c.id, list(c.prepare_diags))))
                 c.prepare_reply = None
 
-    def _undo(self, c: _Change) -> None:
+    def _undo(self, c: _Change, sticky: Iterable[Diagnostic] = ()) -> None:
         """Put back everything this change did here, newest first. Calling it again does nothing."""
         if c.undo_diags:
             return  # a failed undo needs recovery, not a second attempt reported as success
         before = len(self.diagnostics)
         try:
             self._undo_actions(c)
-            if self.rt.resources.pending == c.id and len(self.diagnostics) == before:
+            self.diagnostics += sticky
+            if self.rt.resources.pending == c.id and not self.rt.resources.failed and len(self.diagnostics) == before:
                 self.rt.resources.finish(c.id)
                 self.rt.reclaim_memory()
         except Exception as e:  # noqa: BLE001 - cleanup failures also prevent resuming
@@ -474,7 +476,9 @@ class Participant:
             c.undo.reverse_reload = None
         self.rt.config.discard_staged()
         if c.staged:
-            self.rt.discard_staged()
+            r = self.rt.discard_staged()
+            if isinstance(r, Failed):
+                self.diagnostics += r.diagnostics
             c.staged = False
         for ua in reversed(c.draining_actions):  # last: the instance serving again hears it
             try:
@@ -642,13 +646,8 @@ class Participant:
             if c.crossed:
                 c.phase = "fenced"
                 return e.failed if isinstance(e, _Failed) else self._fail("execute", e)
-            self._undo(c)  # Abort acknowledges the undo, or reports that recovery is required
-            if isinstance(e, _Failed):
-                # reload() can fail to restore its old instances before returning Failed.
-                # Finish the participant's cleanup, then keep that rollback failure sticky.
-                rollback_errors = [d for d in e.failed.diagnostics if d.phase == "rollback" and d.severity == "error"]
-                self.diagnostics += rollback_errors
-                c.undo_diags += rollback_errors
+            sticky = [d for d in e.failed.diagnostics if d.phase == "rollback" and d.severity == "error"] if isinstance(e, _Failed) else ()
+            self._undo(c, sticky)  # Abort acknowledges the undo, or reports that recovery is required
             c.phase = "undone"
             return e.failed if isinstance(e, _Failed) else self._fail("execute", e)
         c.phase = "executed"
@@ -754,11 +753,11 @@ class Participant:
         self._rollback(c)
         return self._resume(c, rolled_back=True)
 
-    def _rollback(self, c: _Change) -> None:
+    def _rollback(self, c: _Change, sticky: Iterable[Diagnostic] = ()) -> None:
         for d in (c.prepare_reply, c.drain_reply, c.pause_reply):
             if d is not None:
                 d.resolve(fail(COMPONENT, "abort", "change aborted", code="change.aborted"))
-        self._undo(c)
+        self._undo(c, sticky)
 
     def _resume(self, c: _Change, *, rolled_back: bool) -> Result[Resumed]:
         if c.undo_diags:
