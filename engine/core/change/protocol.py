@@ -90,6 +90,8 @@ class Committed(msgspec.Struct, frozen=True):
 class Resume(msgspec.Struct, frozen=True):
     change_id: int
     identity: Identity
+    epoch: int | None = None
+    """A newly started loop joins at the last epoch retired before its launch."""
 
 
 class Abort(msgspec.Struct, frozen=True):

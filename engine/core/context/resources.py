@@ -94,7 +94,7 @@ class Resources:
         if lease is None:
             value = factory()
             lease = self._leases[key] = _Lease(value, lambda: close(value), owner, kind)
-        elif lease.owner == owner:
+        elif lease.owner == owner and lease.kind == kind:
             return lease.value, None
         elif lease.owner is not None or lease.kind != kind:
             raise RuntimeError(f"{owner}: incompatible live lease {key}")
@@ -102,6 +102,8 @@ class Resources:
             lease.owner = owner
 
         def release() -> None:
+            if lease.owner != owner:
+                return
             lease.owner = None
             if self.pending is None:
                 lease.close()

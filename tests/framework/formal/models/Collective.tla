@@ -9,12 +9,19 @@ Init ==
     /\ event = [op |-> "Init", tx |-> 0]
     /\ s = [phase |-> "local", ready |-> {}, entered |-> FALSE, done |-> {},
             decision |-> "open", acks |-> {}, ended |-> {}, rollback |-> FALSE,
-            generation |-> 1, released |-> FALSE, serving |-> 0, checked |-> {}]
+            generation |-> 1, released |-> FALSE, serving |-> 0, checked |-> {}, stale |-> {}]
 
 Ready(p) ==
     /\ s.phase = "local" /\ p \notin s.ready
     /\ s' = [s EXCEPT !.ready = @ \cup {p}]
     /\ Mark("Ready", p)
+
+\* Each invalid receipt represents a mismatched change, incarnation, key
+\* or epoch. It fails the complete-set check before any rank may enter.
+Stale(p) ==
+    /\ s.phase = "local" /\ p \notin s.ready
+    /\ s' = [s EXCEPT !.ready = @ \cup {p}, !.stale = @ \cup {p}]
+    /\ Mark("Stale", p)
 
 Reject ==
     /\ s.phase = "local"
@@ -23,6 +30,7 @@ Reject ==
 
 Enter ==
     /\ s.phase = "local" /\ (s.ready = Peers \/ Bug = "EarlyEnter")
+    /\ (s.stale = {} \/ Bug = "StaleReady")
     /\ s' = [s EXCEPT !.phase = "executing", !.entered = TRUE]
     /\ Mark("Enter", 0)
 
@@ -73,20 +81,29 @@ Reopen ==
                       !.serving = IF s.decision = "abort" \/ Bug = "IgnoreDecision" THEN 1 ELSE 2]
     /\ Mark("Reopen", 0)
 
-Next == Reject \/ Enter \/ Decide \/ Resume \/ Fail \/ Restart \/ Reopen
-        \/ \E p \in Peers: Ready(p) \/ Execute(p) \/ Ack(p) \/ Stopped(p) \/ Check(p)
-Spec == Init /\ [][Next]_vars
+Fatal ==
+    /\ s.phase \in {"revoked", "checking"}
+    /\ s' = [s EXCEPT !.phase = "fatal"]
+    /\ Mark("Fatal", 0)
+
+Next == Reject \/ Enter \/ Decide \/ Resume \/ Fail \/ Restart \/ Reopen \/ Fatal
+        \/ \E p \in Peers: Ready(p) \/ Stale(p) \/ Execute(p) \/ Ack(p) \/ Stopped(p) \/ Check(p)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Terminates == <>(s.phase \in {"final", "fatal"})
 
 TypeOK == /\ s.generation \in {1, 2} /\ s.serving \in {0, 1, 2}
           /\ s.decision \in {"open", "commit", "abort"}
           /\ s.done \subseteq Peers /\ s.acks \subseteq s.done
 ReadyBarrier == s.entered => s.ready = Peers
+FreshBarrier == s.entered => s.stale = {}
+FatalFenced == s.phase = "fatal" => s.serving = 0
 NoCollectiveRollback == s.entered => ~s.rollback
 ReleaseBarrier == s.released => s.acks = Peers
 FencedReplacement == s.generation = 2 => s.ended = Peers
 ValidatedBeforeOpen == s.generation = 2 /\ s.serving # 0 => s.checked = Peers
 DurableOutcome == s.serving # 0 => s.serving = (IF s.decision = "commit" THEN 2 ELSE 1)
 NeverLocalAbort == ~s.rollback
+NeverFatal == s.phase # "fatal"
 NeverNormalCommit == ~(s.generation = 1 /\ s.serving = 2)
 NeverRestoreOld == ~(s.generation = 2 /\ s.serving = 1)
 NeverRestoreNew == ~(s.generation = 2 /\ s.serving = 2)

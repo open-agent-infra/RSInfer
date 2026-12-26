@@ -48,6 +48,8 @@ class KernelCatalog:
     def slot(self, definition: str, *, backend: str = "auto", **shape: int) -> Slot:
         slot = Slot(self, definition, shape, backend)
         self._slots.setdefault(definition, WeakSet()).add(slot)
+        if backend == "auto":
+            self.dispatch.slots.setdefault(definition, WeakSet()).add(slot)
         return slot
 
     def begin(self) -> Binding:
@@ -69,6 +71,8 @@ class KernelCatalog:
             if any(i.solution.id == item.solution.id for i in self._implementations):
                 raise ValueError(f"kernel solution {item.solution.id!r} is already registered")
             undo = self._implementations.register(item)
+            # An unpinned choice depends on the candidate set, including future additions.
+            self.dispatch.invalidate(("candidates", item.solution.definition))
         self._changed(item)
         owner = current_instance()
         name = item.name if isinstance(item, Definition) else item.solution.id
@@ -88,6 +92,7 @@ class KernelCatalog:
             name = item.solution.definition
         else:
             name = item.name
+            self.dispatch.invalidate(("definition", name))
         for slot in self._slots.get(name, ()):
             slot.run = slot.link
 
@@ -113,6 +118,10 @@ class KernelCatalog:
             yield used
         finally:
             self._trace = outer
+            if outer is not None:
+                for slots in self._slots.values():
+                    for slot in slots:
+                        slot.run = slot.link
 
     def definition(self, name: str) -> Definition:
         for d in self._definitions:
@@ -165,6 +174,9 @@ class KernelCatalog:
             source = f"backend {backend!r} has " if backend != "auto" else ""
             raise LookupError(f"{source}no {'capturable ' if capture else ''}solution of {where} ({phase} {rows}: {want})")
         solution = fitting[0].id
+        self.dispatch.readers.setdefault(("definition", definition), WeakSet()).add(self.binding)
+        if not want:
+            self.dispatch.readers.setdefault(("candidates", definition), WeakSet()).add(self.binding)
         self.dispatch.bind(self.binding, phase if backend == "auto" else phase + "." + backend, definition, rows, solution)
         if self._trace is not None:
             self._trace.add(solution)

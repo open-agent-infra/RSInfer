@@ -102,8 +102,8 @@ class CudaGraph:
     def close(self) -> None:
         self.ready = False
         if self._closed is not None:
-            closed, self._closed = self._closed, None
             self.raw.reset()
+            closed, self._closed = self._closed, None
             self.descriptors.clear()
             self.owners.clear()
             closed()
@@ -143,8 +143,8 @@ class Recorder:
         pool = self.pool if self.epoch is None else self.epoch.prepare()
         graph = CudaGraph(self._closed, audit=self.epoch is not None)
         self.open += 1
-        with self.warmup():
-            try:
+        try:
+            with self.warmup():
                 graph.raw.capture_begin(pool=pool)
                 try:
                     with capture_storage(graph.owners, graph.descriptors):
@@ -154,10 +154,10 @@ class Recorder:
                 if self.epoch is not None:
                     self.epoch.audit(graph.raw, graph.owners.values())
                     graph.raw.instantiate()
-                graph.ready = True
-            except BaseException:
-                graph.close()
-                raise
+            graph.ready = True
+        except BaseException:
+            graph.close()
+            raise
 
 
 class CudaGraphPlatform(TorchEagerPlatform):

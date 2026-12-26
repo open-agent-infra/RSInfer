@@ -320,6 +320,10 @@ class ConfigStore:
         for table in (r.runtime, r.startup):
             for k in [k for k in table if k[1] == reader]:
                 del table[k]
+        for plan, reads in list(r.plan_build.items()):
+            reads[:] = [record for record in reads if record.reader != reader]
+            if not reads:
+                del r.plan_build[plan]
 
     def drop_plan(self, plan_id: str) -> None:
         self._reads.plan_build.pop(plan_id, None)

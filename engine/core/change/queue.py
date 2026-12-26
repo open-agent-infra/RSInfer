@@ -65,7 +65,6 @@ class ChangeQueue:
                         and item.cs.computed_under != current:
                     dropped.append(item)
                     continue
-                self._internal_streak = 0
                 return item, dropped
             normal_waiting = bool(self._lanes["normal"])
             if self._lanes["internal"] and (not normal_waiting or self._internal_streak < 1):

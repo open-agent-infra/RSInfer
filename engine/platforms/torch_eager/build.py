@@ -111,7 +111,11 @@ def artifact_key(root: Path, inputs: set[Path], sources: Sequence[Path], flags: 
         linked = set(sources)
         for source in sources:
             deps = subprocess.check_output([*command(source), "-MM", "-MT", "unit", str(source)], text=True)
-            linked.update(check_inputs(root, inputs, shlex.split(deps.partition(":")[2].replace("\\\n", " "))))
+            names = shlex.split(deps.partition(":")[2].replace("\\\n", " "))
+            # Relative -I paths produce depfile names relative to the compiler's working directory.
+            if root.is_absolute():
+                names = [os.path.abspath(name) for name in names]
+            linked.update(check_inputs(root, inputs, names))
         key = build_key(root, linked, args)
         tmp = directory / "inputs.tmp"
         tmp.write_text(json.dumps([key, sorted(str(p.relative_to(root)) for p in linked)]))

@@ -1,8 +1,8 @@
 ----------------------- MODULE SequentialTransactions -----------------------
 EXTENDS Naturals, FiniteSets, TLC
-CONSTANTS Peers, RollbackFails, RestartPeers, Bug
+CONSTANTS Peers, RollbackFails, RestartPeers, FirstCommits, Bug
 Txns == {1, 2}
-Kinds == {"Prepare", "Pause", "Execute", "Commit", "Resume", "Abort"}
+Kinds == {"Prepare", "Drain", "Pause", "Execute", "Commit", "Resume", "Abort"}
 VARIABLE s
 vars == <<s>>
 Msg(t, k, p) == <<t, k, p>>
@@ -24,8 +24,11 @@ DeliverPrepare(t, p) ==
     /\ s.current[p] = 0 /\ <<t, p>> \notin s.closed
     /\ s' = [s EXCEPT !.current[p] = t, !.phase[p] = "prepared",
              !.replies = @ \cup {Msg(t, "Prepare", p)}]
+DeliverDrain(t, p) ==
+    /\ Msg(t, "Drain", p) \in s.sent /\ s.current[p] = t /\ s.phase[p] = "prepared"
+    /\ s' = [s EXCEPT !.phase[p] = "drained", !.replies = @ \cup {Msg(t, "Drain", p)}]
 DeliverPause(t, p) ==
-    /\ Msg(t, "Pause", p) \in s.sent /\ s.current[p] = t /\ s.phase[p] = "prepared"
+    /\ Msg(t, "Pause", p) \in s.sent /\ s.current[p] = t /\ s.phase[p] = "drained"
     /\ s' = [s EXCEPT !.phase[p] = "paused", !.paused[p] = TRUE,
              !.replies = @ \cup {Msg(t, "Pause", p)}]
 DeliverExecute(t, p) ==
@@ -68,10 +71,10 @@ Advance(from, to, kind, nextKind) ==
     /\ s' = [s EXCEPT !.pc = to, !.sent = @ \cup Broadcast(s.tx, nextKind)]
 Decide ==
     /\ s.pc = "execute" /\ AllAck("Execute")
-    /\ IF s.tx = 1
+    /\ IF s.tx = 1 /\ ~FirstCommits
        THEN s' = [s EXCEPT !.pc = "abort", !.decision[1] = "abort",
                   !.sent = @ \cup Broadcast(1, "Abort")]
-       ELSE s' = [s EXCEPT !.pc = "commit", !.decision[2] = "commit"]
+       ELSE s' = [s EXCEPT !.pc = "commit", !.decision[s.tx] = "commit"]
 SendCommit ==
     /\ s.pc = "commit" /\ s.decision[s.tx] = "commit"
     /\ ~(Broadcast(s.tx, "Commit") \subseteq s.sent)
@@ -93,40 +96,43 @@ NextTransaction ==
 \* original endpoint generation; this is a transport assumption, not an extra
 \* incarnation field in the Python change messages.
 Restart(p) ==
-    /\ RestartPeers /\ s.tx = 1 /\ s.pc = "done" /\ s.result[1] = "aborted"
+    /\ RestartPeers /\ s.tx = 1 /\ s.pc = "done" /\ s.result[1] \in {"aborted", "committed"}
     /\ ~s.recovery /\ s.current[p] = 0 /\ s.generation[p] = 1
     /\ s' = [s EXCEPT !.generation[p] = 2, !.closed = @ \ {<<1, p>>}]
 
 Next == \/ \E t \in Txns, p \in Peers:
-              DeliverPrepare(t, p) \/ DeliverPause(t, p) \/ DeliverExecute(t, p)
+              DeliverPrepare(t, p) \/ DeliverDrain(t, p) \/ DeliverPause(t, p) \/ DeliverExecute(t, p)
               \/ DeliverCommit(t, p) \/ DeliverResume(t, p)
         \/ \E p \in Peers: DeliverAbort(p)
         \/ \E k \in Kinds, p \in Peers: LateRequest(k, p)
         \/ \E t \in Txns, k \in Kinds, p \in Peers: Observe(t, k, p)
-        \/ Advance("prepare", "pause", "Prepare", "Pause")
+        \/ Advance("prepare", "drain", "Prepare", "Drain")
+        \/ Advance("drain", "pause", "Drain", "Pause")
         \/ Advance("pause", "execute", "Pause", "Execute")
         \/ Advance("commit", "resume", "Commit", "Resume")
         \/ Decide \/ SendCommit \/ Finish \/ Timeout \/ NextTransaction
         \/ \E p \in Peers: Restart(p)
-Spec == Init /\ [][Next]_vars
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Terminates == <>(s.recovery \/ s.result[2] # "pending")
 TypeOK == /\ s.tx \in Txns /\ s.current \in [Peers -> Txns \cup {0}]
           /\ s.value \in [Peers -> {0, 1, 2}] /\ s.identity \in [Peers -> {0, 1, 2}]
           /\ s.paused \in [Peers -> BOOLEAN] /\ s.broken \subseteq Peers
 ReceiptHasEvidence == s.acks \subseteq s.replies
 NoClosedReactivation == \A p \in Peers: <<s.current[p], p>> \notin s.closed
-CompletedFirstNotReopened == s.result[1] = "aborted" => \A p \in Peers: s.current[p] # 1
+CompletedFirstNotReopened == s.result[1] \in {"committed", "aborted"} => \A p \in Peers: s.current[p] # 1
 NewTransactionPreserved == \A p \in Peers:
     (Msg(2, "Prepare", p) \in s.replies /\ <<2, p>> \notin s.closed) => s.current[p] = 2
 FailedFirstBlocksSecond == s.result[1] = "failed" => s.tx = 1
 RollbackPaused == \A p \in s.broken: s.paused[p]
 ServingMatchesEffect == \A p \in Peers: ~s.paused[p] => s.value[p] = s.identity[p]
-CommitBarrier == (\E p \in Peers: ~s.paused[p] /\ s.identity[p] = 2) =>
-                 Broadcast(2, "Commit") \subseteq s.acks
+CommitBarrier == \A t \in Txns: (\E p \in Peers: ~s.paused[p] /\ s.identity[p] = t) =>
+                 Broadcast(t, "Commit") \subseteq s.acks
 ExecutedEvidence == s.pc \in {"commit", "resume"} =>
-                    \A p \in Peers: s.value[p] = 2
+                    \A p \in Peers: s.value[p] = s.tx
 HonestSecondCommit == s.result[2] = "committed" =>
                       \A p \in Peers: s.value[p] = 2 /\ s.identity[p] = 2 /\ ~s.paused[p]
 NeverSecondCommit == s.result[2] # "committed"
+NeverConsecutiveCommits == ~(s.result[1] = "committed" /\ s.result[2] = "committed" /\ s.lateDuringSecond)
 NeverLateThenCommit == ~(s.lateDuringSecond /\ s.result[2] = "committed")
 NeverFailedRollback == s.broken = {}
 NeverRestartThenCommit == ~((\E p \in Peers: s.generation[p] = 2) /\ s.result[2] = "committed")

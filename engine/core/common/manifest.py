@@ -41,6 +41,14 @@ def is_service_name(name: str) -> bool:
     return _SERVICE_RE.fullmatch(name) is not None
 
 
+def native_module(name: str) -> str:
+    """Map snapshot-relative extension paths (including ABI tags) to import names."""
+    if not name.endswith((".so", ".pyd")):
+        return name
+    directory, _, file = name.rpartition("/")
+    return (directory.replace("/", ".") + "." if directory else "") + file.partition(".")[0]
+
+
 class UnitSection(msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defaults=True):
     """The entry point and its optional ahead-of-reload build step."""
 

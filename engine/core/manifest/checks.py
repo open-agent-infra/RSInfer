@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Mapping
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from types import MappingProxyType
 
 from core.common.framework import FrameworkModules
 from core.common.ids import UnitId
+from core.common.manifest import native_module
 from core.common.result import Diagnostic, diag
 from core.sourcetree import Tree, read_tree
 from core.supervisor.topology import Topology
@@ -139,7 +141,8 @@ def _roles(tree: Tree, topology: Topology | None, errors: list[Diagnostic]) -> N
     roles = [CONTROL_ROLE, *(r.name for r in topology.roles)] if topology is not None else [CONTROL_ROLE]
     for role in roles:
         units = tree.role_units(topology, role)
-        provided = set(HOST_SERVICES.get(role, PROCESS_HOST_SERVICES))
+        provided: dict[str, UnitId | None] = dict.fromkeys(HOST_SERVICES.get(role, PROCESS_HOST_SERVICES))
+        order = TopologicalSorter[UnitId]()
         for uid in units:
             s = tree.units.get(uid)
             if s is None:
@@ -149,7 +152,12 @@ def _roles(tree: Tree, topology: Topology | None, errors: list[Diagnostic]) -> N
             if role not in s.manifest.unit.process:
                 errors.append(diag(COMPONENT, "topology", f"is placed in role {role!r} but its process list is "
                                    f"{s.manifest.unit.process}", subject=uid, code="manifest.wrong_role"))
-            provided |= set(s.manifest.provides.services)
+            for name in s.manifest.provides.services:
+                if name in provided:
+                    errors.append(diag(COMPONENT, "services", f"{name} already provided by "
+                                       f"{provided[name] or 'the host'} in role {role!r}",
+                                       subject=uid, code="manifest.service_conflict"))
+                provided[name] = uid
         for uid in units:
             s = tree.units.get(uid)
             if s is None:
@@ -159,6 +167,13 @@ def _roles(tree: Tree, topology: Topology | None, errors: list[Diagnostic]) -> N
                     errors.append(diag(COMPONENT, "services", f"requires {name}, which nothing in role {role!r} "
                                        "provides", subject=uid, code="manifest.unprovided_service",
                                        hint="it would wait in PENDING forever"))
+                elif (provider := provided[name]) is not None:
+                    order.add(uid, provider)
+        try:
+            order.prepare()
+        except CycleError as exc:
+            errors.append(diag(COMPONENT, "services", f"required service cycle in role {role!r}: {exc.args[1]}",
+                               subject=role, code="manifest.service_cycle"))
 
 
 def _imports(tree: Tree, parsed: Mapping[str, ast.Module], framework: FrameworkModules,
@@ -248,10 +263,12 @@ def _natives(tree: Tree, errors: list[Diagnostic], warnings: list[Diagnostic]) -
         present = {p.relative_to(tree.root).as_posix() for p in s.directory.rglob("*")
                    if p.is_file() and p.name.endswith(NATIVE_SUFFIXES)}
         for path in sorted(present - declared):
+            if native_module(path) in declared:
+                continue
             errors.append(diag(COMPONENT, "native", f"{path} is not in capabilities.native_extensions", subject=uid,
                                code="manifest.undeclared_native",
                                hint="a native module cannot be unloaded; declared ones restart the process"))
-        for path in sorted(declared - present):
+        for path in sorted(declared - present - {native_module(p) for p in present}):
             warnings.append(diag(COMPONENT, "native", f"declares {path}, which is not in the tree", subject=uid,
                                  code="manifest.missing_native", severity="warning"))
 

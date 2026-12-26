@@ -29,7 +29,7 @@ from typing import Any
 
 from core.common.framework import FrameworkModules
 from core.common.ids import InstanceId, ProcId, UnitId
-from core.common.manifest import UnitManifest
+from core.common.manifest import UnitManifest, native_module
 from core.common.result import Diagnostic, Failed, Ok, Result, Severity, diag
 from core.context.config import ConfigEntry, ConfigStore, ConfigView, read_phase
 from core.context.flags import RuntimeFlags
@@ -736,7 +736,7 @@ class UnitRuntime:
     def _escalation(self, changed: Iterable[str]) -> list[Diagnostic]:
         out: list[Diagnostic] = []
         declared = {
-            ext: s.id for s in self._slots.values() for ext in s.manifest.capabilities.native_extensions
+            native_module(ext): s.id for s in self._slots.values() for ext in s.manifest.capabilities.native_extensions
         }
         for m in sorted(set(changed)):
             if self.framework.contains(m):

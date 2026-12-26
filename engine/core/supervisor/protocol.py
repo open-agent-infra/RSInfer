@@ -40,6 +40,8 @@ class ProcSpec(msgspec.Struct, frozen=True):
     """Grows every time the supervisor spawns this ProcId; reports about older ones are stale."""
     start_paused: bool = False
     """A transaction starts candidate processes fenced until all participants commit."""
+    start_epoch: int | None = None
+    """A restored process starts serving without a Resume RPC on rollback."""
 
 
 # ------------------------------------------------------ agent -> supervisor

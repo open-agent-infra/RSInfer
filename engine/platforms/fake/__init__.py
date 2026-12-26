@@ -64,6 +64,7 @@ class FakeBuffer:
     freed: bool = False
     version: int = 0
     """Bumped by ``write()``: content changes, address stays."""
+    owns_storage: bool = True
 
     def write(self) -> None:
         if self.freed:
@@ -92,7 +93,7 @@ class FakeVirtualRange:
         nbytes = _size(shape, dtype)
         if offset + nbytes > self.mapped:
             raise ValueError(f"view [{offset}, {offset + nbytes}) beyond mapped {self.mapped}")
-        return FakeBuffer(self.device, self.base + offset, nbytes, shape, dtype)
+        return FakeBuffer(self.device, self.base + offset, nbytes, shape, dtype, owns_storage=False)
 
 
 @dataclass(eq=False)
@@ -132,6 +133,7 @@ class FakeGraph:
     values: list[ValueDep] = field(default_factory=list[ValueDep])
     replays: int = 0
     closed: bool = False
+    ready: bool = False
 
     def close(self) -> None:
         self.closed = True
@@ -141,6 +143,8 @@ class FakeGraph:
     def check(self) -> list[str]:
         if self.closed:
             return ["graph is closed"]
+        if not self.ready:
+            return ["graph is not ready"]
         problems: list[str] = []
         for step in self.steps:
             for b in step.buffers:
@@ -186,6 +190,10 @@ class FakeGraphRecorder:
         try:
             with observe_values(graph.values.append):
                 yield graph
+            graph.ready = True
+        except BaseException:
+            graph.close()
+            raise
         finally:
             p._capturing = None  # pyright: ignore[reportPrivateUsage]
 
@@ -219,7 +227,7 @@ class FakePlatform:
         if self._used[device] + physical > self._devices[device].total_bytes:
             raise FakeOOM(f"device {device}: {physical} more bytes do not fit")
         addr = self._next[device]
-        self._next[device] += -(-nbytes // _ALIGN) * _ALIGN
+        self._next[device] += max(1, -(-nbytes // _ALIGN)) * _ALIGN
         self._used[device] += physical
         return addr
 
@@ -238,7 +246,8 @@ class FakePlatform:
         if buf.freed:
             raise RuntimeError(f"double free at {buf.addr:#x}")
         buf.freed = True
-        self._used[buf.device] -= buf.nbytes
+        if buf.owns_storage:
+            self._used[buf.device] -= buf.nbytes
 
     def tensor(self, buf: Buffer) -> Any:
         raise TypeError("the fake platform has no tensors; run real kernels on torch_eager")

@@ -42,3 +42,37 @@ jobs:
       - name: pytest without tests/framework (the framework did not change)
         if: steps.scope.outputs.framework == 'false'
         run: uv run pytest -n 2 --ignore=tests/framework
+
+  formal:
+    runs-on: ubuntu-latest
+    env:
+      OMP_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: scope
+        name: Check formal verification scope
+        continue-on-error: true
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Only a successful, empty PR diff can skip verification.
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" && -n "$BASE" ]] &&
+             git diff --quiet --no-renames "$BASE...HEAD" -- engine/ tests/framework/ pyproject.toml uv.lock .github/; then
+            echo "formal=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-java@v4
+        if: steps.scope.outputs.formal != 'false'
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: astral-sh/setup-uv@v6
+        if: steps.scope.outputs.formal != 'false'
+        with:
+          enable-cache: false
+          cache-local-path: ~/.cache/uv
+      - if: steps.scope.outputs.formal != 'false'
+        run: uv sync --python 3.12 --extra cpu
+      - if: steps.scope.outputs.formal != 'false'
+        run: uv run python tests/framework/formal/run.py --bootstrap --jobs 4 --replay

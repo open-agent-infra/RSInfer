@@ -159,6 +159,7 @@ class NodeAgent:
         self.procs: dict[ProcId, _Proc] = {}
         self._materialized: dict[Identity, float] = {}
         self._materializing: set[Identity] = set()
+        self._spawning: dict[Path, Identity] = {}
         self._shm = itertools.count()
         self._lifecycle: dict[ProcId, asyncio.Lock] = {}
         """Spawn and Stop of one ProcId run one at a time: a repeated request sees the first one's result."""
@@ -298,7 +299,7 @@ class NodeAgent:
         """Keep the snapshots processes started from, those the supervisor says they still
         load code from (after in-place changes), those being made, and the newest others."""
         in_use = {rec.spec.identity for rec in self.procs.values() if rec.exit_code is None}
-        keep = in_use | set(keep_also) | self._materializing
+        keep = in_use | set(keep_also) | self._materializing | set(self._spawning.values())
         others = sorted((t, i) for i, t in self._materialized.items() if i not in keep)
         for _, identity in others[: max(0, len(others) - self.tun.snapshot_retention)]:
             _rmtree(self.snapshot_dir(identity))
@@ -332,6 +333,7 @@ class NodeAgent:
         spec_path = run_dir / "spec.msgpack"
         spec_path.write_bytes(msgspec.msgpack.encode(spec))
         read_fd, write_fd = os.pipe()
+        self._spawning[run_dir] = spec.identity
         try:
             process = await asyncio.create_subprocess_exec(
                 self.python, "-P", "-s", "-m", "unit.runtime.host", str(spec_path),
@@ -343,6 +345,7 @@ class NodeAgent:
             os.close(read_fd)
             raise
         finally:
+            del self._spawning[run_dir]
             os.close(write_fd)
         rec = self.procs[spec.proc] = _Proc(spec, process, run_dir)
         threading.Thread(target=_drain_log, args=(read_fd, rec, self.tun), daemon=True).start()
@@ -361,7 +364,7 @@ class NodeAgent:
 
     async def stop(self, proc: ProcId, timeout_s: float, incarnation: int) -> Result[msgspec.Struct]:
         rec = self.procs.get(proc)
-        if rec is None:
+        if rec is None or rec.spec.incarnation < incarnation:  # Stop may overtake Spawn
             return fail(COMPONENT, "stop", f"{proc} is unknown", code="agent.unknown_proc")
         if rec.spec.incarnation != incarnation:  # a late Stop must not hit the successor
             return fail(COMPONENT, "stop", f"incarnation {incarnation} is not the one here ({rec.spec.incarnation})",

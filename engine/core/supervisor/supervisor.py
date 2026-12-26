@@ -203,8 +203,12 @@ class Supervisor:
             rec = self.procs.get(beat.proc)
             if rec is None or rec.spec.incarnation != beat.incarnation:
                 continue  # about an earlier process with this ProcId
-            if beat.state == "exited" and rec.state in ("SPAWNING", "RUNNING"):
-                self._lose_proc(rec, f"exited with {beat.exit_code}")
+            if beat.state == "exited":
+                if rec.state == "STOPPING":
+                    rec.state, rec.exit_code = "STOPPED", beat.exit_code
+                    rec.checked_in.set()
+                elif rec.state in ("SPAWNING", "RUNNING"):
+                    self._lose_proc(rec, f"exited with {beat.exit_code}")
         return Ok(CheckedIn())
 
     def _exited(self, msg: Exited) -> Result[msgspec.Struct]:
@@ -363,7 +367,8 @@ class Supervisor:
         specs = {p: self._spec(topo, d, identity, plan_for) for p, d in desired.items()}
         current = {p: rec.desired for p, rec in self.procs.items() if rec.state == "RUNNING"}
         changed = {p for p in desired
-                   if p in current and specs[p] != msgspec.structs.replace(self.procs[p].spec, incarnation=0)}
+                   if p in current and specs[p] != msgspec.structs.replace(self.procs[p].spec, incarnation=0,
+                                                                         start_epoch=None)}
         plan = diff_topology(current, desired, changed)
 
         to_spawn = [*plan.restart, *plan.start]
@@ -391,7 +396,7 @@ class Supervisor:
 
     async def spawn(self, desired: DesiredProc, spec: ProcSpec) -> Result[None]:
         host = self.hosts.get(desired.proc.host)
-        if host is None:
+        if host is None or host.lost:
             return fail(COMPONENT, "spawn", "host is not registered", subject=str(desired.proc),
                         code="supervisor.no_host")
         self._incarnation[desired.proc] = self._incarnation.get(desired.proc, 0) + 1
@@ -399,10 +404,13 @@ class Supervisor:
         rec = self.procs[desired.proc] = _Proc(desired, spec, "SPAWNING", snapshots={spec.identity})
         r = await self.client.call(host.agent, Spawn(spec), timeout=self.tun.rpc_timeout_s)
         if isinstance(r, Failed):
-            rec.state = "LOST"
-            return r
-        assert isinstance(r.value, Spawned)
-        rec.local_pid = r.value.local_pid
+            if rec.state == "SPAWNING":
+                rec.state = "LOST"
+            if rec.state != "RUNNING":  # a matching CheckIn can precede the RPC timeout
+                return r
+        else:
+            assert isinstance(r.value, Spawned)
+            rec.local_pid = r.value.local_pid
         try:
             await asyncio.wait_for(rec.checked_in.wait(), self.tun.checkin_timeout_s)
         except TimeoutError:
@@ -430,10 +438,12 @@ class Supervisor:
                                    Stop(proc, timeout_s if timeout_s is not None else self.tun.stop_timeout_s,
                                         rec.spec.incarnation),
                                    timeout=self.tun.rpc_timeout_s + (timeout_s or self.tun.stop_timeout_s))
-        if isinstance(r, Failed) and r.has_code("agent.stale_stop"):
+        if isinstance(r, Failed) and (r.has_code("agent.stale_stop") or rec.exit_code is not None):
             rec.state = "STOPPED"  # this incarnation is not running there any more
             return Ok(None)
         if isinstance(r, Failed):
+            rec.state = "LOST"
+            rec.checked_in.set()
             return r
         assert isinstance(r.value, Stopped)
         rec.state = "STOPPED"
@@ -462,14 +472,14 @@ class Supervisor:
                 return r
         return await self.launch(plan, identity, topo, start_paused=start_paused)
 
-    async def relaunch_previous(self, proc: ProcId) -> Result[None]:
+    async def relaunch_previous(self, proc: ProcId, *, epoch: int | None = None) -> Result[None]:
         prev = self._previous.get(proc)
         if prev is None:
             return Ok(None)
         r = await self.stop(proc)
         if isinstance(r, Failed):
             return r
-        r = await self.spawn(*prev)
+        r = await self.spawn(prev[0], msgspec.structs.replace(prev[1], start_epoch=epoch))
         if isinstance(r, Ok):
             self._previous.pop(proc, None)
         return r
@@ -501,7 +511,7 @@ class Supervisor:
     def forget(self, proc: ProcId) -> None:
         self.procs.pop(proc, None)
 
-    async def restart(self, procs: list[ProcId]) -> Result[None]:
+    async def restart(self, procs: list[ProcId], *, epoch: int | None = None) -> Result[None]:
         """Stop + spawn with the same spec. State units in these processes are lost."""
         errors: list[Diagnostic] = []
         for p in procs:
@@ -514,7 +524,7 @@ class Supervisor:
             if isinstance(r, Failed):
                 errors += r.diagnostics
                 continue
-            r = await self.spawn(rec.desired, rec.spec)
+            r = await self.spawn(rec.desired, msgspec.structs.replace(rec.spec, start_epoch=epoch))
             if isinstance(r, Failed):
                 errors += r.diagnostics
         return Failed(errors) if errors else Ok(None)

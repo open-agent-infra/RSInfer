@@ -25,7 +25,7 @@ from core.change.state import IdentityManifest
 from core.change.types import EMPTY, ActionPlan, ChangeSet, ProcActions, UnitAction
 from core.common.framework import FrameworkModules
 from core.common.ids import ProcId, UnitId
-from core.common.manifest import ConfigKeyDecl, UnitSection
+from core.common.manifest import ConfigKeyDecl, UnitSection, native_module
 from core.common.result import Diagnostic, Failed, Ok, Result, diag
 from core.context.config import config_entries
 from core.sourcetree import Tree, module_of
@@ -291,6 +291,7 @@ class _Planner:
 
     def natives_touch(self, units: list[UnitId]) -> bool:
         changed = {p.removeprefix("engine/") for p in self.changed_paths}
+        modules = {native_module(p) for p in changed if p.endswith(NATIVE_SUFFIXES)}
         for uid in units:
             for tree in (self.w.new_tree, self.base_tree):
                 s = tree.units.get(uid)
@@ -299,7 +300,7 @@ class _Planner:
                 declared = set(s.manifest.capabilities.native_extensions)
                 own = {p for p in changed if p.endswith(NATIVE_SUFFIXES)
                        and (tree.root / p).resolve().is_relative_to(s.directory.resolve())}
-                if declared & changed or own:
+                if declared & changed or declared & modules or own:
                     return True
         return False
 

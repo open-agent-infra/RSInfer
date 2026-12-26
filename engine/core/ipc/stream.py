@@ -373,8 +373,12 @@ class ShmReader:
                 return data
             if not self._replaceable:
                 if r.u64(_O_WCLOSED):
+                    if r.u64(_O_HEAD) != tail:  # final publication raced the empty snapshot
+                        continue
                     raise StreamClosed("producer closed the stream")
                 if r.gone(_O_WBEAT, _L_WRITER, self._tun.peer_timeout_s):
+                    if r.u64(_O_HEAD) != tail:
+                        continue
                     raise PeerLost("step-stream writer is gone")
             if wake_check is not None and wake_check():
                 return None
