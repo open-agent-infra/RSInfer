@@ -263,9 +263,6 @@ class Outbox:
             written.append(self.queue.popleft()[2])
         return written
 
-    def drop(self, tags: set[int]) -> None:
-        self.queue = deque(e for e in self.queue if e[2] not in tags)
-
 
 class Scheduler:
     def __init__(self, *, table: Table, order: OrderPolicy, compose: ComposePolicy,
@@ -534,9 +531,8 @@ class Scheduler:
             return
         if Capacity.SECTION in parts:
             capacity = cast(Capacity, parts[Capacity.SECTION])
-            self._capacity(rank, capacity.items)
-            if capacity.identity == self.identity():
-                self.capacity_wanted.discard(rank)
+            if capacity.identity == self.identity() or (not capacity.identity and not self.capacity_wanted):
+                self._capacity(rank, capacity.items)
         answer = cast(Answer | None, parts.get(StepFailure.SECTION) or parts.get(Resync.SECTION)
                       or parts.get(Sampled.SECTION))
         if answer is None:
@@ -556,6 +552,7 @@ class Scheduler:
         domain = self._of(rank)
         said = [self.capacity[r] for r in self.domains[domain] if r in self.capacity]
         if len(said) < len(self.domains[domain]):
+            self.capacity_wanted.discard(rank)
             return
         kinds = set.intersection(*(set(c) for c in said))
         lowest = {k: min(c[k] for c in said) for k in sorted(kinds)}
@@ -565,6 +562,9 @@ class Scheduler:
         except ValueError as e:
             self._note(f"capacity {lowest} not taken: {e}")
             return
+        if self.capacity_wanted:
+            # A corrected report from any rank can complete the domain's handshake.
+            self.capacity_wanted.difference_update(self.domains[domain])
         cap = ledger.max_requests
         if cap is not None and cap < self.settings.max_batch:
             self._note(f"at most {cap} requests run at once, not sched.max_batch = {self.settings.max_batch}: "
@@ -625,13 +625,13 @@ class Scheduler:
         for f in self.flights:  # not given up: on their way to the new worker, which refuses them
             if f not in void and rank not in f.answers:
                 f.refused_by.add(rank)
-        if len(self.domains) > 1:
-            # What the other domains ran of these steps counts: only this rank's answer is given up,
-            # as if its worker had refused them (its domain's requests on them end below).
-            for f in void:
-                f.answers[rank] = Resync(why)
-                f.refused_by.add(rank)
-            void = []
+                if restarted:
+                    # Even a full plan can reference a prefix the replacement never held.
+                    f.void.add(domain)
+        # Keep FIFO retirement and wait for the remaining writers, even in a single domain.
+        for f in void:
+            f.answers[rank] = Resync(why)
+            f.refused_by.add(rank)
             self.recheck = True
         if not lost:
             self._note(f"{why}; no request was on it")
@@ -640,15 +640,7 @@ class Scheduler:
             request = self.table.get(rid)
             if request is not None and not request.finished():
                 self._error(request, f"{why}: what the request had there is gone")
-        tags = {f.epoch for f in void}
-        for f in void:
-            self.flights.remove(f)
-            ledger.retire(f.epoch, ran=False)
-            for rid in self.table.retire(f.epoch, ran=False):
-                self._reap(rid)
-        for outbox in self.plans:
-            outbox.drop(tags)
-        self._note(f"{why}: {len(lost)} request(s) ended" + (f", step(s) {sorted(tags)} given up" if tags else ""))
+        self._note(f"{why}: {len(lost)} request(s) ended")
 
     def _retire_ready(self) -> None:
         while self.fault is None and self.flights and len(self.flights[0].answers) == len(self.results):
@@ -687,6 +679,11 @@ class Scheduler:
                 split.add(domain)
                 continue
             if domain in flight.void:
+                if not flight.refused_by.isdisjoint(ranks):
+                    # Discard the obsolete result and retry rebased rows from position zero.
+                    split.add(domain)
+                    refused_by.update(flight.refused_by)
+                    continue
                 self.flights.appendleft(flight)
                 self._fail(flight.epoch, None, f"step {flight.epoch} ran after the workers refused the step "
                                                "before it, without a full delta")
@@ -836,6 +833,8 @@ class Scheduler:
         offset = 0
         for row, count in zip(rows, counts, strict=True):
             if row in flight.samples:
+                if count != 1 and row not in flight.speculative:
+                    return None
                 keep_rows.append(row)
                 keep_counts.append(count)
                 keep_tokens.extend(tokens[offset:offset + count])
@@ -940,7 +939,8 @@ class Scheduler:
             if not added.ok:
                 self._refuse(route, new.request, "; ".join(d.reason for d in added.diagnostics))
                 continue
-            if self._ready and (why := self._too_long(self._extent(len(new.prompt), new.max_tokens))):
+            if self._ready and (why := self._too_long(self._extent(len(new.prompt), new.max_tokens))) \
+                    and not self.capacity_wanted:
                 self._error(added.value, why)
         for abort in requests.abort:
             request = self.table.get(abort.request)
@@ -1233,6 +1233,7 @@ class Scheduler:
                                                          ("decoding", decoding)) for c in cs}
         seen: set[int] = set()
         prompt_tokens = new_rows = 0
+        has_decode = False
         for t in takes:
             if t.request in seen or t.request not in allowed:
                 raise PolicyError(f"{t} names a request twice, or one that cannot run now")
@@ -1241,6 +1242,7 @@ class Scheduler:
             if kind == "decoding":
                 if t.tokens != 1:
                     raise PolicyError(f"{t}: a decoding request takes exactly 1 token")
+                has_decode = True
                 continue
             if not 1 <= t.tokens <= c.prompt - c.planned:
                 raise PolicyError(f"{t}: {c.prompt - c.planned} prompt tokens are left")
@@ -1249,6 +1251,9 @@ class Scheduler:
         if prompt_tokens > self.settings.token_budget or new_rows > free_rows:
             raise PolicyError(f"{prompt_tokens} prompt tokens and {new_rows} new rows; the budget is "
                               f"{self.settings.token_budget} tokens and {free_rows} rows")
+        if prompt_tokens and has_decode and self.settings.draft_tokens:
+            # Apply the same rule to a retry after a refused admission.
+            return [t for t in takes if allowed[t.request][0] != "decoding"]
         return takes
 
     def _flight_eta(self, flight: Flight) -> float:
@@ -1354,9 +1359,6 @@ class Scheduler:
                     else:
                         free = []
                     takes = self._decide(waiting_cs, prefilling_cs, view.decoding, view.free_rows)
-                    if self.settings.draft_tokens and any(kinds[t.request][0] != "decoding" for t in takes):
-                        # No mixed step with speculation (SGLang disables mixed chunks): the prompts go first.
-                        takes = [t for t in takes if kinds[t.request][0] != "decoding"]
                     refused = self._carry_out(step, takes, kinds, tokens, free)
                     if not step.rows and refused:
                         takes = self._decide([], prefilling_cs, view.decoding, view.free_rows)

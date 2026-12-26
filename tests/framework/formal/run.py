@@ -230,6 +230,101 @@ def cases() -> list[dict[str, Any]]:
     suite("StopHold", "Stop Prefix Lossless Safe Flushed",
           {"ChunkOnly": "Stop", "EmitPrefix": "Safe", "ExposeStop": "Prefix", "HoldAtEnd": "Flushed"},
           "NeverStopJoined NeverPartialEnd NeverTwoHeld NeverFirstOfTwo", "Done")
+
+    suite("Flights", "FIFO Barrier Held Paired NoResurrection FreshHome",
+          {"SkipHead": "FIFO", "DiscardSurvivor": "Barrier", "ReapLost": "Held",
+           "DoubleLoss": "Paired", "KeepLost": "NoResurrection", "StrandRank": "Drained"},
+          "NeverHole NeverBothLost NeverResultsFirst NeverPlansFirst", "Drained")
+    suite("Recovery", "Silent SameIdentity KeepUntilAdopt Reset",
+          {"HangClient": "Silent", "WriteAfterFail": "Silent", "GiveUpEarly": "KeepUntilAdopt",
+           "UndoFault": "SameIdentity", "StayFaulted": "Repair", "KeepDelta": "Reset",
+           "SkipAdopt": "Reset", "StaleClient": "Silent"},
+          "NeverRepaired NeverLateAfterAdopt NeverAbortedFault", "Repair")
+    suite("Domains", "VoidMask Refusal SafeAnswer ResetBarrier Accounted",
+          {"ForgetVoid": "VoidMask", "AcceptVoid": "SafeAnswer", "AdvanceStayed": "Accounted",
+           "PlanOverFlight": "ResetBarrier", "NoFull": "Refusal"},
+          "NeverPartial NeverAllVoid NeverLateVoid NeverCrossRefusal", "Settles")
+    suite("Requests", "Bijection Terminal Protected StopCut Applied ValidCount Source Extent",
+          {"SubmitFinished": "Terminal", "ForgetPending": "Bijection", "EagerReap": "Protected",
+           "LengthFirst": "StopCut", "LateOutput": "StopCut", "DropCompute": "Applied",
+           "BadAccept": "ValidCount", "BadPromptCount": "ValidCount", "HostToken": "Source",
+           "ShortReserve": "Extent"},
+          "NeverLateSample NeverTie NeverTwoCanceled NeverInvalid NeverWindow NeverZeroPrompt", "Reclaimed")
+    suite("MatchMemo", "Coherent",
+          {"MissInsert": "Coherent", "DeadMatch": "Coherent", "LocalPop": "Coherent"},
+          "NeverDeepened NeverForgot", "Reused")
+    suite("Pool", "Exclusive Conserved NoEarlyReturn",
+          {"HighWater": "NoEarlyReturn", "DuplicateGrant": "Exclusive", "ForgetCancel": "Conserved",
+           "ForgetRetry": "Returned"},
+          "NeverReversed NeverRecycled NeverPoolRollback", "Returned")
+
+    suite("CapacityGate", "TransferFence Reopened FreshReports Capacity CanServe NoStaleReject",
+          {"IgnoreCache": "TransferFence", "AbortHeld": "Reopened", "KeepReports": "FreshReports",
+           "InstallOld": "FreshReports", "BadCapacity": "Capacity", "RejectGrowth": "NoStaleReject",
+           "SkipCapacity": "CanServe", "StuckCapacity": "Resumed"},
+          "NeverCacheDrain NeverInvalidCapacity NeverOldCapacity NeverLateShrink NeverCacheAbort", "Resumed")
+    suite("Rebase", "DrainFence ReplayOnly FullRetry Recovery",
+          {"TrustOldPrefix": "ReplayOnly", "EarlyDrain": "DrainFence", "DeltaRetry": "FullRetry",
+           "ForgetFault": "Recovery", "SkipAdoptFlight": "Recovery", "SkipRetry": "Completes"},
+          "NeverFullSample NeverRebasedFault NeverNoRoom NeverDiscardedSample", "Completes")
+    suite("Buckets", "Lockstep LocalRows NoPadding DraftWidth",
+          {"HoldDecode": "LocalRows", "DropIdle": "Lockstep", "PadRows": "NoPadding", "LoseDraft": "DraftWidth"},
+          "NeverParallelDecode NeverIdleBucket NeverMixedDomains", "Sent")
+
+    suite("Tracking", "NoClash Current Fallback Exact",
+          {"ShareDense": "NoClash", "CountMiss": "Current", "StalePrevious": "Fallback"},
+          "NeverConsecutive NeverWide NeverMissThenWrite", "Retired")
+
+    suite("PrefixLeases", "Covers PathLocks NodeLocks Leased",
+          {"RegressAnchor": "Covers", "ForgetCopyUnlock": "NodeLocks", "PinOnce": "NodeLocks",
+           "TakeLocked": "Leased", "NoBaseLock": "PathLocks", "NoBaseState": "NodeLocks",
+            "EarlyClear": "Leased", "NeverClear": "Clears"},
+          "NeverSplitLocks NeverDeferred NeverFinalUnpin NeverReloadState", "Clears")
+
+    suite("WorkerQueue", "Depth FIFO Latched CapacityOnly Synchronized",
+          {"ThirdSlot": "Depth", "ReadyFirst": "FIFO", "ClearLatch": "Latched", "Sentinel": "CapacityOnly",
+           "EarlySync": "Synchronized", "StayBlocked": "Quiesced"},
+          "NeverFollowerFirst NeverReconnectAtZero NeverWorkerBusyPause NeverSyncBacklog", "Quiesced")
+    suite("BatchDelta", "Coherent Repaired Private NoOldToken",
+          {"UncaughtApply": "Coherent", "UsePartial": "Repaired", "RowZero": "Private",
+           "KeepLast": "NoOldToken", "DropResync": "Done"},
+          "NeverHalfAssignment NeverFailedForward NeverRepairSuccess", "Done")
+    suite("CommGroups", "Ordered Retained Unpublished Released",
+          {"HandleFirst": "Ordered", "DestroyRestored": "Retained", "LeakWarmup": "Unpublished",
+           "PublishEarlyGroup": "Released"},
+          "NeverWarmFail NeverRestoredGroup NeverNewGroup", "Settled")
+
+    suite("UploadSlots", "Both Pinned Isolated Off",
+          {"IgnoreCopied": "Both", "IgnoreConsumed": "Both", "FreeRetired": "Pinned",
+           "RearmPoison": "Isolated", "DropPoison": "Pinned", "SkipConsumeDrain": "Off",
+           "StayArmed": "Settles"},
+          "NeverCopyFirst NeverRetiredFailure NeverDisableRetired NeverWrapped NeverReaped", "Settles")
+
+    suite("ReplayTicket", "Admitted Exact Identity",
+          {"LeakVerify": "Exact", "KeepTicket": "Exact", "EqualNotSame": "Identity",
+           "PublishFailed": "Exact", "PublishUnfinished": "Exact", "StaleReplay": "Admitted"},
+          "NeverReusePrefill NeverExtendVerify NeverLateExtend NeverFailedVerify NeverVerifyIdle", "Finish")
+    suite("DirtyTail", "Clean Sound Minimal",
+          {"OldBound": "Sound", "OffByOne": "Clean", "SkipPositions": "Clean", "NoShrink": "Minimal"},
+          "NeverPartialCopy NeverClearedIdle NeverGrown", "Done")
+
+    suite("SpecBounds", "Ownership Bounds Tight Capacity",
+          {"OptimisticLB": "Bounds", "ShortUB": "Tight", "HostOnly": "Capacity", "NoPages": "Capacity",
+           "NoContext": "Capacity", "StaleCompletion": "Ownership", "OldEnvelope": "Bounds",
+           "StallAccept": "Published"},
+          "NeverExactPage NeverHostLag NeverSuperseded NeverThreePending NeverTightContext", "Published")
+    suite("AcceptRing", "Physical Conserved Fresh Ordered",
+          {"DepthOnly": "Physical", "LogicalSlot": "Physical", "DiscardA": "Conserved",
+           "StaleLength": "Fresh", "LastFirst": "Ordered"},
+          "NeverBlockedWrap NeverWrappedSlot NeverSupersedeTwo", "Complete")
+    suite("HttpGate", "Exclusive Paused SentFirst",
+          {"StatesFirst": "Exclusive", "CountLate": "Exclusive", "IgnoreBuilt": "Paused",
+           "IgnoreGate": "Exclusive", "GeneratorOnly": "Drains", "TimeoutUnsent": "SentFirst"},
+          "NeverGateHandoff NeverRefused NeverHeaderDrop NeverTimeoutDrop", "Drains")
+    suite("SendLock", "Ownership Dropped Once",
+          {"UnlockedSend": "Ownership", "PublishOutside": "Ownership", "NoAbort": "Dropped",
+           "LoseGeneration": "Ownership"},
+          "NeverCancelledBefore NeverCancelledAfter NeverExpiredSend", "Answered")
     return out
 
 

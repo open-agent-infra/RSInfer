@@ -148,7 +148,12 @@ def join(size: int, rank: int, rendezvous: str, device_backend: str, timeout_s: 
     if device_backend == "nccl":
         device_group = dist.new_group(list(range(size)), backend="nccl")
         # NCCL builds its communicator at the first collective: now, not inside a step.
-        dist.all_reduce(torch.zeros(1, device="cuda"), group=device_group)
+        try:
+            dist.all_reduce(torch.zeros(1, device="cuda"), group=device_group)
+        except BaseException:
+            if device_group is not None and not isinstance(device_group, int):
+                dist.destroy_process_group(device_group)
+            raise
     return Group(size, rank, device_group)
 
 

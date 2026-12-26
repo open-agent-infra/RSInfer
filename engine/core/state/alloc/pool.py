@@ -183,8 +183,11 @@ class Pool:
         self._free_ready()
 
     def _free_ready(self) -> None:
-        for request, last in list(self.releases.items()):
-            if last <= self.retired:
+        # Steps are submitted in order. A later retirement can leave a writer below the watermark.
+        oldest = next(iter(self._by_step)) if self._by_step else None
+        for request in tuple(self.releases):
+            last = self.releases[request]
+            if last <= self.retired and (oldest is None or oldest > last):
                 self.free.extend(self.holdings.pop(request).items)
                 del self.releases[request]
 

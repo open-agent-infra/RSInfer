@@ -289,8 +289,8 @@ class PyTorchExecutor:
         last_token = self.batch.binding.buffers()["last_token"]
         device = last_token.device
         begin = self._mark(device)
-        self.batch.apply(delta, state)
         try:
+            self.batch.apply(delta, state)
             if self.spec is not None:
                 self.spec.supersede(delta, plan, is_async_decode=async_decode)
             return self._run(epoch, plan, state, chosen, eager, last_token, begin, start, async_decode=async_decode)
@@ -305,11 +305,11 @@ class PyTorchExecutor:
         reason = self.batch.check(delta, plan)
         device = self.batch.binding.buffers()["last_token"].device
         begin = self._mark(device)
-        if not reason:
-            self.batch.apply(delta, state)
-            if self.spec is not None:
-                self.spec.supersede(delta, plan)
         try:
+            if not reason:
+                self.batch.apply(delta, state)
+                if self.spec is not None:
+                    self.spec.supersede(delta, plan)
             if self.idle is not None:
                 self.idle()
         except BaseException:

@@ -230,7 +230,7 @@ class WorkerLoop:
             self.last_write = self.clock()
             if epoch > 0:
                 self.epoch = max(self.epoch or 0, epoch)
-            else:
+            elif self.announcing:  # only the prepended Capacity acknowledges the connection
                 self.announcing, self.announced_on = False, self.results.generation
 
     def _record(self, epoch: int, *sections: tuple[str, msgspec.Struct]) -> bytes:

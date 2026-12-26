@@ -170,6 +170,7 @@ class Plans:
         """What every bucket was recorded over."""
 
     def replay_idle(self) -> bool:
+        self.replayed = self._prepared_prefill = None
         if self.idle_graph is None or self.deps is None or not self.deps.valid():
             return False
         prepare_idle = getattr(self.eager.model, "prepare_idle", None)
@@ -188,7 +189,7 @@ class Plans:
         return list(self.graphs)
 
     def get(self, key: PlanKey) -> Plan:
-        self._prepared_prefill = None
+        self.replayed = self._prepared_prefill = None
         if key.bucket == 0:
             return self.eager
         if key.phase == "decode" and key.bucket in self.graphs:
@@ -199,7 +200,7 @@ class Plans:
 
     def prefill_hidden(self, batch: PersistentBatch, plan: BatchPlan, input_ids: Tensor, positions: Tensor,
                        last_index: Tensor) -> tuple[Tensor, Tensor]:
-        self._prepared_prefill = None
+        self.replayed = self._prepared_prefill = None
         for backend in self.eager.backends:
             backend.prepare(batch, plan, PlanKey("prefill", 0))
         out = self.eager.model.forward_hidden(input_ids, positions, last_index)
@@ -241,8 +242,9 @@ class Plans:
                 try:
                     graph = self.verify_graphs[min(fits)]
                     out = graph.run(batch, view, input_ids, positions)
+                    out = self._finish_verify_out(graph, out, greedy)
                     self.replayed = graph
-                    return self._finish_verify_out(graph, out, greedy)
+                    return out
                 except StaleGraph:
                     if self.required:
                         raise
@@ -258,9 +260,9 @@ class Plans:
         """The draft model's forward: replayed for a speculative step's decode forwards and its extend
         (a decode view with ``draft_tokens``, after ``verify``), eager for a prefill's extend."""
         prepared = self._prepared_prefill
+        graph, self.replayed = self.replayed, None
         self._prepared_prefill = None
         if view.phase == "decode" and view.draft_tokens:
-            graph, self.replayed = self.replayed, None
             if graph is not None and graph.extend is not None:
                 return graph.extend.run(view, input_ids, last_index)
             if self.required and self.verify_graphs:
@@ -322,6 +324,7 @@ class Plans:
 
     def draft_chain_dev(self, batch: PersistentBatch, n: int, idx_dev: Tensor,
                         start_dev: Tensor, *, sync_bucket: int = 0) -> Tensor | None:
+        self.replayed = self._prepared_prefill = None
         if sync_bucket < 0:
             return None
         need = max(n, sync_bucket)
@@ -337,6 +340,7 @@ class Plans:
 
     def draft_decode_dev(self, batch: PersistentBatch, n: int, idx_dev: Tensor, input_ids: Tensor,
                          positions: Tensor, hidden: Tensor, *, sync_bucket: int = 0) -> tuple[Tensor, Tensor] | None:
+        self.replayed = self._prepared_prefill = None
         if sync_bucket < 0:
             return None
         need = max(n, sync_bucket)
@@ -370,8 +374,8 @@ class Plans:
                 raise
             return None
         if out is not None:
+            out = self._finish_verify_out(graph, out, greedy)
             self.replayed = graph
-            return self._finish_verify_out(graph, out, greedy)
         return out
 
     def draft_extend_fast(self, n: int, input_ids: Tensor, last_index: Tensor) -> tuple[Tensor, Tensor] | None:

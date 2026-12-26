@@ -470,6 +470,7 @@ class RadixLedger:
             self.chunk = self.page
         self.grid = math.lcm(self.chunk, self.page)
         self.decode_grid = math.lcm(self.grid, track_interval) if self.slot_kind is not None else self.page
+        self.separate_spec_tracks = True  # unless the configured window rules out consecutive writes
         self.max_states_per_path = max_states_per_path
         self.matches: dict[int, tuple[int, int, Match]] = {}
         """``(tree.version, tree.insert_version, Match)`` of the requests still waiting."""
@@ -692,6 +693,8 @@ class RadixLedger:
             if speculative:
                 track[self.slot_kind] = (h.track[h.next_idx], -self.decode_grid)
                 r.track, r.decode = (h.next_idx, -self.decode_grid), True
+                if self.separate_spec_tracks:
+                    h.next_idx = 1 - h.next_idx
                 where = None
             else:
                 where = self._track(h, start, upto)
@@ -760,9 +763,14 @@ class RadixLedger:
                 assert advanced is not None
                 start, end = h.committed, h.committed + advanced[request]
                 if r.track is not None and start // self.decode_grid != end // self.decode_grid:
-                    h.prev_seqlen = h.last_seqlen
+                    if r.track[0] != h.last_idx:
+                        h.prev_seqlen = h.last_seqlen
                     h.last_seqlen, h.last_idx = end // self.decode_grid * self.decode_grid, r.track[0]
-                    h.next_idx = 1 - r.track[0]
+                    if not self.separate_spec_tracks:
+                        h.next_idx = 1 - h.last_idx
+                elif r.track is not None and h.next_idx != r.track[0]:
+                    # No later reservation took the other slot. Reuse the unwritten target.
+                    h.next_idx = 1 - h.last_idx
                 h.committed = end
                 if r.restore:
                     h.restored = True
@@ -779,7 +787,7 @@ class RadixLedger:
                     h.committed = r.upto
             else:
                 h.position = min(h.position, r.previous)
-                if r.track is not None and not r.speculative:
+                if r.track is not None:
                     h.next_idx = 1 - h.last_idx
                 if r.restore:
                     h.restore_step = None

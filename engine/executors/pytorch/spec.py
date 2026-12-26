@@ -354,7 +354,10 @@ class Speculative:
             return False
         self.settle_ready()
         if not self._pending or len(self._pending) >= 3:
-            # Cap unsettled queue at 3 so 4-slot device/host rings (_pin_lens / _events) never wrap.
+            return False
+        # Supersession can leave holes. The first slot to wrap onto a live reader
+        # must belong to the FIFO head, even when fewer than three results remain.
+        if self._events and self._pending[0].event is self._events[self._len_slot & 3]:
             return False
         if plan.phase != "decode" or plan.draft_tokens != self.draft_tokens:
             return False
