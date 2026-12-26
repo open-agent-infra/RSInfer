@@ -715,6 +715,11 @@ class Participant:
             return Failed([error])
         c.draining_actions.clear()
         self.host.identity = c.identity
+        plan = c.actions.plan_after or self.host.spec.plan
+        self.host.spec = msgspec.structs.replace(
+            self.host.spec, identity=c.identity, start_paused=False,
+            plan=msgspec.structs.replace(plan, identity=c.identity),
+        )
         c.phase = "committed"
         c.renew()
         return Ok(Committed(c.id, c.identity))
