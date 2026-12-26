@@ -2,8 +2,8 @@
 EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS Peers, RemoveOld, LostStop, RollbackFails, Bug
-Kinds == {"Prepare", "Pause", "Execute", "Commit", "Resume", "Abort"}
-Phases == {"idle", "prepared", "paused", "executed", "committed", "resumed", "aborted", "broken"}
+Kinds == {"Prepare", "Drain", "Pause", "Execute", "Commit", "Resume", "Abort"}
+Phases == {"idle", "prepared", "drained", "paused", "executed", "committed", "resumed", "aborted", "broken"}
 VARIABLES pc, decision, phase, effective, label, paused, broken,
           sent, replies, ack, stopConfirmed, oldAlive, recovery, result
 vars == <<pc, decision, phase, effective, label, paused, broken,
@@ -25,8 +25,14 @@ DeliverPrepare(p) ==
     /\ replies' = [replies EXCEPT !["Prepare"] = @ \cup {p}]
     /\ UNCHANGED <<pc, decision, effective, label, paused, broken, sent, ack,
                     stopConfirmed, oldAlive, recovery, result>>
+DeliverDrain(p) ==
+    /\ "Drain" \in sent /\ phase[p] = "prepared"
+    /\ phase' = [phase EXCEPT ![p] = "drained"]
+    /\ replies' = [replies EXCEPT !["Drain"] = @ \cup {p}]
+    /\ UNCHANGED <<pc, decision, effective, label, paused, broken, sent, ack,
+                    stopConfirmed, oldAlive, recovery, result>>
 DeliverPause(p) ==
-    /\ "Pause" \in sent /\ phase[p] = "prepared"
+    /\ "Pause" \in sent /\ phase[p] = "drained"
     /\ phase' = [phase EXCEPT ![p] = "paused"]
     /\ paused' = [paused EXCEPT ![p] = TRUE]
     /\ replies' = [replies EXCEPT !["Pause"] = @ \cup {p}]
@@ -71,7 +77,7 @@ Observe(k, p) ==
     /\ UNCHANGED <<pc, decision, phase, effective, label, paused, broken, sent, replies,
                     stopConfirmed, oldAlive, recovery, result>>
 Advance(from, to, kind, nextKind) ==
-    /\ pc = from /\ ack[kind] = Peers
+    /\ pc = from /\ (ack[kind] = Peers \/ (Bug = "SkipDrain" /\ kind = "Drain"))
     /\ pc' = to /\ sent' = sent \cup {nextKind}
     /\ UNCHANGED <<decision, phase, effective, label, paused, broken, replies, ack,
                     stopConfirmed, oldAlive, recovery, result>>
@@ -128,16 +134,19 @@ UnsafeExpiry(p) ==
     /\ UNCHANGED <<pc, decision, label, broken, sent, replies, ack,
                     stopConfirmed, oldAlive, recovery, result>>
 
-Next == \/ \E p \in Peers: DeliverPrepare(p) \/ DeliverPause(p) \/ DeliverExecute(p)
+Next == \/ \E p \in Peers: DeliverPrepare(p) \/ DeliverDrain(p) \/ DeliverPause(p) \/ DeliverExecute(p)
                          \/ DeliverCommit(p) \/ DeliverResume(p) \/ DeliverAbort(p) \/ UnsafeExpiry(p)
         \/ \E k \in Kinds, p \in Peers: Observe(k, p)
-        \/ Advance("prepare", "pause", "Prepare", "Pause")
+        \/ Advance("prepare", "drain", "Prepare", "Drain")
+        \/ Advance("drain", "pause", "Drain", "Pause")
         \/ Advance("pause", "execute", "Pause", "Execute")
         \/ Advance("commit", "resume", "Commit", "Resume")
         \/ Executed \/ StopOld \/ DecideCommit \/ SendCommit \/ FailBeforeDecision
         \/ FinishCommit \/ FinishAbort \/ Timeout
 
-Spec == Init /\ [][Next]_vars
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Terminates == <>(pc = "done")
+DrainBarrier == "Pause" \in sent => ack["Drain"] = Peers
 TypeOK == /\ phase \in [Peers -> Phases] /\ effective \in [Peers -> {0, 1}]
           /\ label \in [Peers -> {0, 1}] /\ paused \in [Peers -> BOOLEAN]
           /\ broken \in [Peers -> BOOLEAN] /\ sent \subseteq Kinds

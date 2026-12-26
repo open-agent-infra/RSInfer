@@ -557,6 +557,8 @@ class Participant:
             return self._fail("pause", "change was already undone; waiting for Abort")
         if c.phase == "preparing":
             return self._fail("pause", "not prepared yet")
+        if c.actions.drain and c.phase in ("prepared", "draining"):
+            return self._fail("pause", "required drain has not completed")
         if c.phase == "pausing" and c.pause_reply is not None:
             c.pause_reply.resolve(fail(COMPONENT, "pause", "superseded by a repeated Pause", code="change.duplicate"))
         c.phase = "pausing"
@@ -725,6 +727,8 @@ class Participant:
             return Ok(done)
         c = self.change
         if c is None and self._initial_resume_pending and self.host.identity == msg.identity:
+            if msg.epoch is not None and self.host.has_loop():
+                self.host.epoch = msg.epoch
             self.host.paused = False
             self._initial_resume_pending = False
             done = Resumed(msg.change_id, msg.identity, snapshots=self._snapshots(), units=self.host.unit_briefs())
@@ -743,7 +747,7 @@ class Participant:
             reply = Resumed(msg.change_id, self.host.identity, rolled_back=True, units=self.host.unit_briefs())
             self.finished[msg.change_id] = reply
             return Ok(reply)
-        if c.phase == "committed":
+        if c.phase in ("committed", "fenced"):
             return fail(COMPONENT, "abort", "committed decision cannot be rolled back", code="change.already_committed")
         if c.crossed:
             return self._fail("abort", "collective epoch revoked: replace this group")

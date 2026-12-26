@@ -401,9 +401,9 @@ class ControlParticipant:
         """Undo the change here. Errors mean the old control-plane units are not all back: the
         coordinator then requires recovery, as for a participant that did not confirm its rollback."""
         c = self.change
-        self.change = None
         if c is None or c.change_id != change_id:
             return []
+        self.change = None
         errors = [*c.undo_errors, *self._undo(c)]
         if not errors:
             self.rt.resources.finish(change_id)

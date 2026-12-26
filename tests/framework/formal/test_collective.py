@@ -12,7 +12,7 @@ import msgspec
 import pytest
 
 from core.change.coordinator import _Abort, _Run
-from core.change.protocol import Abort, Commit, Execute, Pause, Paused, Prepare, Resume
+from core.change.protocol import Abort, Commit, Execute, Pause, Paused, Prepare, Resume, execution_key
 from core.change.types import ActionPlan, ChangeSet, ProcActions, UnitAction
 from core.common.ids import Identity, ProcId
 from core.common.result import Failed
@@ -24,6 +24,26 @@ from unit.runtime import ProcessPlan
 ROOT = Path(__file__).resolve().parent
 RUNS = Path(os.environ.get("FORMAL_RUNS", ROOT / ".runs"))
 NEW = Identity("new")
+
+
+@pytest.mark.parametrize("fault", ["change_id", "incarnation", "epoch", "key", "absent"])
+def test_a_single_mismatched_ready_field_fences_the_group(harness: Harness, fault: str) -> None:
+    h = harness
+    actions = [ProcActions(p, plan_after=ProcessPlan(p, NEW, [h.unit], collective=True)) for p in h.hosts]
+    run = _Run(1, ChangeSet(OLD), ActionPlan(procs=actions), NEW, prepared=actions,
+               old_topology=Topology([], Mesh({"tp": 2}), [], []))
+    receipts: dict[ProcId, msgspec.Struct] = {}
+    for a in actions:
+        h.sup.procs[a.proc].checkin = CheckIn(a.proc, 2, OLD, {}, [], [], [], [])
+        receipts[a.proc] = Paused(1, 7, 2, execution_key(NEW, a))
+    if fault == "absent":
+        del receipts[h.target]
+    else:
+        receipts[h.target] = msgspec.structs.replace(receipts[h.target], **{fault: "other" if fault == "key" else 9})
+    with pytest.raises(_Abort) as abort:
+        h.coord._check_ready(run, receipts)
+    assert abort.value.diags[0].code == ("change.group_mismatch" if fault == "epoch" else "change.stale_ready")
+    assert not h.coord.log.events("group_ready")
 
 
 @pytest.mark.parametrize("witness", ["NeverLocalAbort", "NeverNormalCommit", "NeverRestoreOld", "NeverRestoreNew"])

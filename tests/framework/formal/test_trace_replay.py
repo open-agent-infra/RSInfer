@@ -14,7 +14,7 @@ from typing import Any
 import msgspec
 import pytest
 
-from core.change.protocol import Abort, Commit, Execute, Pause, Prepare, Resume
+from core.change.protocol import Abort, Commit, Drain, Execute, Pause, Prepare, Resume
 from core.change.types import ProcActions, UnitAction
 from core.common.ids import Identity
 from core.ipc.rpc import Deferred
@@ -48,11 +48,13 @@ class Unit:
             raise RuntimeError("injected abort failure")
         self.value = self.before
     def commit(self):
-        pass
+        if self.commit_fails:
+            raise RuntimeError("injected commit failure")
 '''
 
 CASES = ["witness-NeverCommitted", "witness-NeverExecutedAbort", "witness-NeverTwoCommits",
          "witness-NeverCrossAbort", "witness-NeverUndoFailure",
+         "witness-NeverFenced", "mutant-UndoCommit",
          "mutant-ForgetAbort", "mutant-RearmUndone", "mutant-ResumeFailedUndo"]
 
 
@@ -79,6 +81,7 @@ def test_model_trace_against_real_participant(case: str, tmp_path: Path, pkg: st
         instance: Any = host.runtime.instance(unit.id)
         instance.execute_fails = info["constants"]["ExecuteFails"] == "TRUE"
         instance.abort_fails = info["constants"]["AbortFails"] == "TRUE"
+        instance.commit_fails = info["constants"]["CommitFails"] == "TRUE"
         for index, state in enumerate(states):
             event = state["event"]
             assert event is not None, "unsupported or missing TLC event encoding"
@@ -87,7 +90,7 @@ def test_model_trace_against_real_participant(case: str, tmp_path: Path, pkg: st
                 messages: dict[str, msgspec.Struct] = {
                     "Prepare": Prepare(tx, Identity(f"v{tx}"), ProcActions(
                         PROC, actions=[UnitAction(unit.id, "install", {"value": tx})]), 60.0),
-                    "Pause": Pause(tx, None), "Execute": Execute(tx), "Commit": Commit(tx),
+                    "Drain": Drain(tx, 1), "Pause": Pause(tx, None), "Execute": Execute(tx), "Commit": Commit(tx),
                     "Resume": Resume(tx, Identity(f"v{tx}")), "Abort": Abort(tx),
                 }
                 message = messages[kind]

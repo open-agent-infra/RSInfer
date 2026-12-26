@@ -36,6 +36,7 @@ from unit.runtime.registry import Registry
 
 
 META_DTYPES = MappingProxyType({"bf16": torch.bfloat16, "f16": torch.float16, "f32": torch.float32, "f64": torch.float64,
+                                "fp8": torch.float8_e4m3fn, "fp8_e4m3": torch.float8_e4m3fn,
                                 "i8": torch.int8, "u8": torch.uint8, "i32": torch.int32, "i64": torch.int64})
 
 
@@ -164,6 +165,8 @@ def initialize_dummy_weights(params: Mapping[str, torch.Tensor], low: float = -1
                 param.copy_(tmp_param.to(param.dtype))
             else:
                 param.uniform_(low, high, generator=generator)
+        else:
+            param.zero_()  # restore the cold dummy contents after an in-place refit
 
 
 @dataclass(frozen=True)
@@ -288,7 +291,8 @@ class WeightStore:
             self.decls.pop(name, None)
             if name in self.buffers_:
                 self.platform.free(self.buffers_.pop(name))
-        self.generation += existing
+        if existing or self.generation:  # only the first allocation starts at generation zero
+            self.generation += 1
         if not self.asleep:
             # As the state stores do: memory freed before (this store's, or that of the instances a
             # change unloaded) stays in PyTorch's cache, and these allocations would be cut out of

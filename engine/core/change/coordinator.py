@@ -144,12 +144,15 @@ class _Run:
     executing: bool = False
     """``Execute`` went out: a participant may still be in it, or undo a reload, when ``Abort`` comes."""
     ready: dict[ProcId, Paused] = field(default_factory=dict[ProcId, Paused])
+    epoch: int | None = None
+    retiring_group: bool = False
     lost: asyncio.Event = field(default_factory=asyncio.Event)
     _t: float = field(default_factory=time.monotonic)
 
     @property
     def grouped(self) -> bool:
-        return any(pa.collective for pa in self.plan.procs) or any(s.collective for s in self.plan.spawn)
+        return (self.retiring_group or any(pa.collective for pa in self.plan.procs)
+                or any(s.collective for s in self.plan.spawn))
 
     def lap(self, phase: str) -> None:
         now = time.monotonic()
@@ -455,7 +458,13 @@ class Coordinator:
 
     async def _call(self, proc: ProcId, msg: msgspec.Struct, timeout: float | None = None
                     ) -> Result[msgspec.Struct]:
-        return await self.sup.call(proc, msg, timeout=timeout or self.sup.tun.rpc_timeout_s)
+        reply = await self.sup.call(proc, msg, timeout=timeout or self.sup.tun.rpc_timeout_s)
+        if isinstance(msg, (Drain, Pause, Execute)) and isinstance(reply, Ok):
+            expected = Drained if isinstance(msg, Drain) else Paused if isinstance(msg, Pause) else Executed
+            if not isinstance(reply.value, expected) or reply.value.change_id != msg.change_id:
+                return fail(COMPONENT, "protocol", f"invalid {expected.__name__} receipt for change {msg.change_id}",
+                            subject=str(proc), code="change.bad_receipt")
+        return reply
 
     async def _gather(self, calls: list[tuple[ProcId, Awaitable[Result[msgspec.Struct]]]]
                       ) -> dict[ProcId, msgspec.Struct]:
@@ -610,8 +619,8 @@ class Coordinator:
         followers = [pa for pa in run.prepared if not pa.leads_epochs]
         paused = await self._gather([(pa.proc, self._call(pa.proc, Pause(run.id, None))) for pa in leaders])
         epochs = [p.epoch for p in paused.values() if isinstance(p, Paused) and p.epoch is not None]
-        after = max(epochs) if epochs else None
-        paused.update(await self._gather([(pa.proc, self._call(pa.proc, Pause(run.id, after))) for pa in followers]))
+        run.epoch = max(epochs, default=None)
+        paused.update(await self._gather([(pa.proc, self._call(pa.proc, Pause(run.id, run.epoch))) for pa in followers]))
         if any(pa.collective for pa in run.prepared):
             self._check_ready(run, paused)
         run.lap("pause")
@@ -649,6 +658,8 @@ class Coordinator:
                     run.reports[str(proc)] = e.report
         topo = run.plan.topology or self.sup.topology
         for proc in run.plan.stop:
+            if (rec := self.sup.procs.get(proc)) is not None and rec.spec.plan.collective:
+                run.retiring_group = True
             r = await self.sup.stop(proc)
             if isinstance(r, Failed):
                 self.recovery_required = True
@@ -658,19 +669,17 @@ class Coordinator:
         # together wait for each other while they load (a communication group's rendezvous).
         # groupby only merges consecutive keys, so sort by role first: a plan ordered by host
         # interleaves roles, and a fragmented role batch would deadlock its load rendezvous.
-        restarts = sorted([pa.restart for pa in run.plan.procs if pa.restart is not None],
-                          key=lambda plan: plan.proc.role)
-        for _, plans in groupby(restarts, key=lambda plan: plan.proc.role):
+        restarts = {pa.proc: pa.restart for pa in run.plan.procs if pa.restart is not None}
+        starts = sorted([*restarts.values(), *run.plan.spawn], key=lambda plan: plan.proc.role)
+        for _, plans in groupby(starts, key=lambda plan: plan.proc.role):
             assert topo is not None
             together = list(plans)
-            run.restarted += [plan.proc for plan in together]
-            await self._started(self.sup.relaunch(plan, run.identity, topo, start_paused=True) for plan in together)
-        for _, plans in groupby(sorted(run.plan.spawn, key=lambda plan: plan.proc.role),
-                                key=lambda plan: plan.proc.role):
-            assert topo is not None
-            together = list(plans)
-            run.spawned += [plan.proc for plan in together]
-            await self._started(self.sup.launch(plan, run.identity, topo, start_paused=True) for plan in together)
+            if restarts and any(plan.collective for plan in together):
+                await self._started(self.sup.stop(plan.proc) for plan in together if plan.proc in restarts)
+            for plan in together:
+                (run.restarted if plan.proc in restarts else run.spawned).append(plan.proc)
+            await self._started((self.sup.relaunch if plan.proc in restarts else self.sup.launch)(
+                plan, run.identity, topo, start_paused=True) for plan in together)
         if run.plan.topology is not None:
             self.sup.topology = run.plan.topology
         if run.plan.control is not None and self.local is not None:
@@ -715,7 +724,7 @@ class Coordinator:
                 return [], resumed
             if time.monotonic() >= deadline:
                 break
-            msg = Resume(run.id, run.identity) if resume else Commit(run.id)
+            msg = Resume(run.id, run.identity, run.epoch) if resume else Commit(run.id)
             if run.grouped:
                 try:
                     replies = await self._gather([(p, call(p, msg)) for p in pending])
@@ -891,12 +900,12 @@ class Coordinator:
             else:
                 self.sup.forget(proc)
         for proc in run.restarted:
-            r = await self.sup.relaunch_previous(proc)
+            r = await self.sup.relaunch_previous(proc, epoch=run.epoch)
             if isinstance(r, Failed):
                 self.recovery_required = True
                 out += r.diagnostics
         for proc in run.stopped:  # their state is gone; they come back from the spec they had
-            r = await self.sup.restart([proc])
+            r = await self.sup.restart([proc], epoch=run.epoch)
             if isinstance(r, Failed):
                 self.recovery_required = True
             out += r.diagnostics if isinstance(r, Failed) else [diag(

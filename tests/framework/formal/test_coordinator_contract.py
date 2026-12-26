@@ -10,13 +10,41 @@ import time
 import msgspec
 import pytest
 
-from core.change.protocol import Abort, Commit, Committed, Resume
-from core.change.types import ActionPlan
+from core.change.protocol import Abort, Commit, Committed, Drain, Drained, Execute, Executed, Pause, Paused, Resume
+from core.change.types import ActionPlan, ProcActions, UnitAction
 from core.common.ids import ProcId
 from core.common.result import Failed, Ok, Result
 from core.supervisor.supervisor import _Host
 from platforms.base import PlatformInfo
 from tests.framework.change.harness import Harness, OLD, harness as harness
+
+
+@pytest.mark.parametrize("phase", [Drain, Pause, Execute])
+def test_stale_receipt_is_not_a_vote(harness: Harness, monkeypatch: pytest.MonkeyPatch,
+                                     phase: type[Drain | Pause | Execute]) -> None:
+    h = harness
+    actions = h.action_plan.procs
+    if phase is Drain:
+        actions[1] = ProcActions(h.target, drain=[UnitAction(h.unit.id, "drain")])
+    actions[0] = msgspec.structs.replace(actions[0], leads_epochs=True)
+    original = h.sup.call
+
+    async def call(proc: ProcId, msg: msgspec.Struct, *, timeout: float | None = None) -> Result[msgspec.Struct]:
+        if proc == h.target and isinstance(msg, phase):
+            # The current request did not arrive. Only a prior transaction's reply is available.
+            return Ok({Drain: Drained(0), Pause: Paused(0, None), Execute: Executed(0, None)}[phase])
+        return await original(proc, msg, timeout=timeout)
+
+    async def main() -> None:
+        monkeypatch.setattr(h.sup, "call", call)
+        await h.coord.start()
+        result = await h.submit()
+        assert h.coord.log.decision(result.change_id) == "abort"
+        assert result.status == "aborted" and not h.coord.recovery_required
+        forbidden = {Drain: "Pause", Pause: "Execute", Execute: "Commit"}[phase]
+        assert not any(name == forbidden for _, name in h.messages)
+
+    asyncio.run(main())
 
 
 @pytest.mark.parametrize("kind", ["Commit", "Resume"])

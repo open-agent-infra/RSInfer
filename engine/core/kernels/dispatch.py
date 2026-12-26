@@ -27,6 +27,7 @@ class Dispatch:
         self.ranges: dict[tuple[str, str], tuple[tuple[int, ...], tuple[str, ...]]] = {}
         self.readers: dict[tuple[str, str], WeakSet[Binding]] = {}
         self.cells: dict[tuple[str, str, int], WeakSet[Binding]] = {}
+        self.slots: dict[str, WeakSet[Any]] = {}
         self.used: dict[tuple[str, str, int], str] = {}
         for phase, definitions in spec.get("entries", {}).items():
             for name, entries in definitions.items():
@@ -39,7 +40,7 @@ class Dispatch:
         bounds: list[int] = []
         solutions: list[str] = []
         for lo, hi, solution in rows:
-            if lo != end + 1 or hi < lo or not solution:
+            if type(lo) is not int or type(hi) is not int or lo != end + 1 or hi < lo or not solution:
                 raise ValueError(f"dispatch gap or overlap: {phase}/{name} after {end}: {lo}..{hi}")
             bounds.append(hi)
             solutions.append(solution)
@@ -82,5 +83,8 @@ class Dispatch:
         self._install(phase, name, entries)
         for key, solution in current.items():
             if self.match(*key) != solution:
+                if phase == "common" and key[2] == 1:
+                    for slot in self.slots.get(name, ()):
+                        slot.run = slot.link
                 for plan in self.cells.pop(key):
                     plan.version += 1

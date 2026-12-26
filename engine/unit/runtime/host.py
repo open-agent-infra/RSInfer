@@ -242,6 +242,8 @@ class ProcessHost:
             # The code root is wherever this host's own code came from: the snapshot.
             plan = msgspec.structs.replace(plan, code_root=str(Path(__file__).resolve().parents[2]))
         loaded = self.runtime.load_process_plan(plan)
+        if self.spec.start_epoch is not None and self.has_loop():
+            self.epoch = self.spec.start_epoch
         self.diagnostics += loaded.diagnostics
         place_launch_thread(self.spec.proc.index, self.spec.platform_options.get("local_ranks", 1))
         checked = self.check_in()

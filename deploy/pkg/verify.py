@@ -170,10 +170,21 @@ def _gate1_check_tree(
         roles_checked.append("sched(core)")
 
     # Validate worker role when at least one model package is installed (provides model@1).
+    # When multiple models are installed with allow_multiple_models=True, each deployed worker
+    # still loads only one model@1 provider; validate each model candidate independently so
+    # engine static checks stay strict on per-role service exclusivity and cycles.
     model_units = [u for u, s in tree.units.items() if "model@1" in s.manifest.provides.services]
+    worker_unit_sets: list[list[UnitId]] = []
     if model_units:
         worker_units = tree.role_units(None, "worker")
-        roles.append(RoleSpec("worker", worker_units, per_rank=True, platform="torch_eager"))
+        if allow_multiple_models and len(model_units) > 1:
+            model_set = set(model_units)
+            worker_unit_sets = [
+                [u for u in worker_units if u not in model_set or u == m]
+                for m in sorted(model_units)
+            ]
+        else:
+            worker_unit_sets = [worker_units]
         roles_checked.append("worker")
 
     # Validate PD router role if pd.router is installed.
@@ -182,36 +193,58 @@ def _gate1_check_tree(
         roles.append(RoleSpec("router", router_units, hosts=[host], per_rank=False, platform="fake"))
         roles_checked.append("router")
 
-    topo = Topology(
-        hosts=[HostSpec(host, "inproc://verify", str(engine_dir.parent))],
-        mesh=Mesh({"tp": 1}),
-        placement=[RankPlacement(0, host, 0)],
-        roles=roles,
-    )
-    errors, warnings = check_tree(engine_dir, topo, FrameworkModules.load(engine_dir))
-    err_lines = [f"[{e.code}] {e.subject}: {e.reason}" for e in errors]
+    fw = FrameworkModules.load(engine_dir)
+    err_lines: list[str] = []
+    warn_lines: list[str] = []
+    seen_errors: set[str] = set()
+    seen_warnings: set[str] = set()
 
-    # Static per-role service uniqueness check (catches ServiceConflictError before runtime).
-    for role_spec in roles:
-        owners: dict[str, list[str]] = {}
-        for uid in role_spec.units:
-            s = tree.units.get(uid)
-            if s is None:
-                continue
-            for svc in s.manifest.provides.services:
-                owners.setdefault(svc, []).append(str(uid))
-        for svc, uids in sorted(owners.items()):
-            if len(uids) <= 1:
-                continue
-            if svc == "model@1" and allow_multiple_models:
-                continue
-            err_lines.append(
-                f"[pkg.service_conflict] {svc}: role {role_spec.name!r} has multiple providers {sorted(uids)}"
-            )
+    role_variants: list[list[RoleSpec]] = (
+        [[*roles, RoleSpec("worker", units, per_rank=True, platform="torch_eager")] for units in worker_unit_sets]
+        if worker_unit_sets
+        else [roles]
+    )
+    for variant_roles in role_variants:
+        topo = Topology(
+            hosts=[HostSpec(host, "inproc://verify", str(engine_dir.parent))],
+            mesh=Mesh({"tp": 1}),
+            placement=[RankPlacement(0, host, 0)],
+            roles=variant_roles,
+        )
+        errors, warnings = check_tree(engine_dir, topo, fw)
+        for e in errors:
+            line = f"[{e.code}] {e.subject}: {e.reason}"
+            if line not in seen_errors:
+                seen_errors.add(line)
+                err_lines.append(line)
+        for w in warnings:
+            line = f"[{w.code}] {w.subject}: {w.reason}"
+            if line not in seen_warnings:
+                seen_warnings.add(line)
+                warn_lines.append(line)
+
+        # Static per-role service uniqueness check (catches ServiceConflictError before runtime).
+        for role_spec in variant_roles:
+            owners: dict[str, list[str]] = {}
+            for uid in role_spec.units:
+                s = tree.units.get(uid)
+                if s is None:
+                    continue
+                for svc in s.manifest.provides.services:
+                    owners.setdefault(svc, []).append(str(uid))
+            for svc, uids in sorted(owners.items()):
+                if len(uids) <= 1:
+                    continue
+                if svc == "model@1" and allow_multiple_models:
+                    continue
+                line = f"[pkg.service_conflict] {svc}: role {role_spec.name!r} has multiple providers {sorted(uids)}"
+                if line not in seen_errors:
+                    seen_errors.add(line)
+                    err_lines.append(line)
 
     return (
         err_lines,
-        [f"[{w.code}] {w.subject}: {w.reason}" for w in warnings],
+        warn_lines,
         tuple(roles_checked),
     )
 
