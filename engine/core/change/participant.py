@@ -306,14 +306,20 @@ class Participant:
         env = {**os.environ, "PYTHONPATH": code_root, "CUDA_VISIBLE_DEVICES": ""}
         devices = self.rt.platform.devices() if self.rt.platform is not None else []
         if devices and "cuda" in devices[0].capabilities:
-            sm = next((c[3:] for c in devices[0].capabilities if c.startswith("sm_") and len(c) >= 5 and c[3:].isdigit()), None)
-            if sm is None:
+            arch = devices[0].gpu_arch
+            if arch is None:
                 raise StagingFailed(fail(COMPONENT, "prepare",
                                          f"no sm_ architecture reported for CUDA device {devices[0].name!r} "
                                          f"(capabilities {devices[0].capabilities}); cannot target its build steps",
                                          subject=str(self.host.spec.proc), code="change.build_failed"))
-            env.update(RSINFER_BUILD_SM=sm, RSINFER_BUILD_SMS=str(devices[0].multiprocessors),
-                       TORCH_CUDA_ARCH_LIST=f"{sm[:-1]}.{sm[-1]}")
+            if arch.startswith("gfx"):
+                for key in ("RSINFER_BUILD_SM", "RSINFER_BUILD_SMS", "TORCH_CUDA_ARCH_LIST"):
+                    env.pop(key, None)
+                env.update(PYTORCH_ROCM_ARCH=arch, HIP_VISIBLE_DEVICES="")
+            else:
+                sm = arch[3:]
+                env.update(RSINFER_BUILD_SM=sm, RSINFER_BUILD_SMS=str(devices[0].multiprocessors),
+                           TORCH_CUDA_ARCH_LIST=f"{sm[:-1]}.{sm[-1]}")
         for unit, entry in steps:
             t0 = time.monotonic()
             # Its own session: an undo stops it and whatever it started (ninja, the compilers); it

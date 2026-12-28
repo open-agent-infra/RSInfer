@@ -4,11 +4,16 @@ graph capture/replay, platform info. Hardware differences stop here.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import Any, Protocol, runtime_checkable
 
 import msgspec
+
+
+def is_gfx_arch(value: str) -> bool:
+    return re.fullmatch(r"gfx[0-9][0-9a-f]*", value) is not None
 
 
 class DeviceInfo(msgspec.Struct, frozen=True):
@@ -17,6 +22,12 @@ class DeviceInfo(msgspec.Struct, frozen=True):
     total_bytes: int
     capabilities: list[str] = []
     multiprocessors: int = 0
+
+    @property
+    def gpu_arch(self) -> str | None:
+        """The same target must drive build grouping and the builder's environment."""
+        return next((c for c in self.capabilities
+                     if is_gfx_arch(c) or (c.startswith("sm_") and len(c) >= 5 and c[3:].isdigit())), None)
 
 
 class PlatformInfo(msgspec.Struct, frozen=True):

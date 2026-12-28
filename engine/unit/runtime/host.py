@@ -254,11 +254,12 @@ class ProcessHost:
         devices = self.runtime.platform.devices() if self.runtime.platform is not None else []
         if not devices or "cuda" not in devices[0].capabilities:
             return ""
-        sm = next((c[3:] for c in devices[0].capabilities
-                   if c.startswith("sm_") and len(c) >= 5 and c[3:].isdigit()), None)
-        if sm is None:
+        arch = devices[0].gpu_arch
+        if arch is None:
             return f"cuda:invalid:{self.spec.proc}"
-        return f"cuda:{sm}:{devices[0].multiprocessors}"
+        if arch.startswith("gfx"):
+            return f"rocm:{arch}:{devices[0].multiprocessors}"
+        return f"cuda:{arch[3:]}:{devices[0].multiprocessors}"
 
     def check_in(self) -> Result[msgspec.Struct]:
         msg = CheckIn(
