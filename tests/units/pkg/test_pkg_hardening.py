@@ -8,12 +8,13 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
 from deploy.pkg import cli
 from deploy.pkg.adapt import create_adapt_scaffold
-from deploy.pkg.env import TargetProfile
+from deploy.pkg.env import TargetProfile, probe_environment
 from deploy.pkg.manifest import discover_variants, load_package
 from deploy.pkg.registry import (
     fetch_remote_variants,
@@ -52,6 +53,53 @@ def _isolate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RSINFER_CONFIG", str(tmp_path / "config.toml"))
     monkeypatch.setenv("RSINFER_PKG_CACHE", str(tmp_path / "cache"))
     monkeypatch.delenv("RSINFER_REGISTRY", raising=False)
+
+
+def _mock_gpu(monkeypatch: pytest.MonkeyPatch, *, hip: bool, props: SimpleNamespace) -> None:
+    torch = ModuleType("torch")
+    version = SimpleNamespace(hip="7.0" if hip else None, cuda=None if hip else "13.0")
+    cuda = SimpleNamespace(
+        is_available=lambda: True,
+        get_device_capability=lambda _: (11, 5) if hip else (10, 0),
+        get_device_properties=lambda _: props,
+    )
+    torch.__dict__.update(version=version, cuda=cuda)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+
+
+def test_probe_rocm_resolves_gfx_packages_and_respects_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_env(tmp_path, monkeypatch)
+    _mock_gpu(monkeypatch, hip=True, props=SimpleNamespace(gcnArchName="gfx1151:sramecc-:xnack-"))
+    reg = tmp_path / "registry"
+    _write_pkg(reg, name="kernels-gfx", category="kernel", devices=["cuda"], archs=["gfx1151"])
+    _write_pkg(reg, name="toy-model", category="model", recommends_pkgs=["kernels-gfx"])
+    profile = probe_environment(detect_runtimes=False)
+    assert (profile.device, profile.arch, profile.cuda_version) == ("cuda", "gfx1151", "")
+    result = resolve_packages(["toy-model"], discover_variants([reg]), profile)
+    assert result.ok and "kernels-gfx" in {pkg.name for pkg in result.packages}
+
+    # Existing workspaces keep the original target until the caller explicitly re-probes.
+    args = ["-w", str(tmp_path / "ws"), "--no-probe-runtimes", "--offline", "--registry", str(reg)]
+    assert _cli_run(["pkg", "init", *args, "--device", "cuda", "--arch", "sm100", "--cuda", "13.0"]) == 0
+    resolve = ["pkg", "resolve", "kernels-gfx", *args]
+    assert _cli_run(resolve) == 1
+    assert _cli_run([*resolve, "--reprobe"]) == 0
+    assert _cli_run([*resolve, "--reprobe", "--arch", "gfx90a"]) == 1
+
+
+@pytest.mark.parametrize("props", [SimpleNamespace(), SimpleNamespace(gcnArchName="sm115")])
+def test_probe_unknown_rocm_arch_never_guesses_sm(monkeypatch: pytest.MonkeyPatch, props: SimpleNamespace) -> None:
+    _mock_gpu(monkeypatch, hip=True, props=props)
+    profile = probe_environment(detect_runtimes=False)
+    assert (profile.device, profile.arch, profile.cuda_version) == ("cuda", "", "")
+
+
+def test_probe_cuda_and_explicit_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mock_gpu(monkeypatch, hip=False, props=SimpleNamespace())
+    gpu = probe_environment(detect_runtimes=False)
+    assert (gpu.device, gpu.arch, gpu.cuda_version) == ("cuda", "sm100", "13.0")
+    cpu = probe_environment(device="cpu", detect_runtimes=False)
+    assert (cpu.device, cpu.arch, cpu.cuda_version) == ("cpu", "", "")
 
 
 def test_manifest_rejects_path_traversal_and_invalid_version(tmp_path: Path) -> None:

@@ -197,7 +197,7 @@ def probe_environment(
     detect_runtimes: bool = True,
     extra_runtimes_to_probe: Sequence[str] = (),
 ) -> TargetProfile:
-    """Probe the current host's Python, CUDA/SM arch, and optional accelerator runtimes."""
+    """Probe the current host's Python, GPU architecture, and optional accelerator runtimes."""
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     os_name = platform.system().lower()
     detected_device = "cpu"
@@ -210,9 +210,16 @@ def probe_environment(
 
             if torch.cuda.is_available():
                 detected_device = "cuda"
-                major, minor = torch.cuda.get_device_capability(0)
-                detected_arch = f"sm{major}{minor}"
-                cuda_ver = str(torch.version.cuda or "")
+                if getattr(torch.version, "hip", None):
+                    # ROCm uses torch.cuda too, but its capability tuple is not an NVIDIA SM.
+                    props = torch.cuda.get_device_properties(0)
+                    gfx = str(getattr(props, "gcnArchName", "")).partition(":")[0].strip().lower()
+                    if re.fullmatch(r"gfx[0-9][0-9a-f]*", gfx):
+                        detected_arch = gfx
+                else:
+                    major, minor = torch.cuda.get_device_capability(0)
+                    detected_arch = f"sm{major}{minor}"
+                    cuda_ver = str(torch.version.cuda or "")
         except Exception:  # noqa: BLE001
             pass
 
