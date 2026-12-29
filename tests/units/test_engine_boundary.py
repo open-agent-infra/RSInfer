@@ -1339,6 +1339,79 @@ def test_holder_size_supports_extra_item_bytes_and_fixed_items() -> None:
         overcommit_holder.size(decls, 0, fixed_items={"kv.paged": 100})
 
 
+@pytest.mark.covers(edges=("call", "state"), kinds=("logic", "state"))
+def test_holder_and_executor_enforce_int32_slot_capacity_bounds() -> None:
+    """Automatic ``Holder`` budgets cap at the ``int32`` slot limit; explicit over-limit counts
+    and oversized ``StateStore.capacity()`` fail fast with ``ValueError``."""
+    decls = [
+        StateDecl("kv.paged", 0, {"k": ((16, 1, 64), "bf16")}, "request", tokens_per_item=16),
+        StateDecl("swa.slots", 1, {"r": ((64, 64), "bf16")}, "slot"),
+    ]
+    max_pages = (1 << 31) // 16 - 1
+    max_slots = (1 << 31) - 1
+
+    huge_auto = Holder(0, cpu=True, mem_fraction=0.85, state_ratio=1.0, max_slots=0, cpu_bytes=1 << 46)
+    auto_sized = huge_auto.size(decls, 0)
+    assert auto_sized["kv.paged"] == max_pages
+    assert auto_sized["swa.slots"] == max_slots
+
+    with pytest.raises(ValueError, match="int32 slot limit"):
+        huge_auto.size(decls, 0, fixed_items={"kv.paged": max_pages + 1})
+    with pytest.raises(ValueError, match="int32 slot limit"):
+        Holder(0, cpu=True, mem_fraction=0.85, state_ratio=0.5, max_slots=0,
+               max_pages=max_pages + 1, cpu_bytes=1 << 46).size(decls, 0)
+    with pytest.raises(ValueError, match="int32 slot limit"):
+        Holder(0, cpu=True, mem_fraction=0.85, state_ratio=0.5, max_slots=max_slots + 1,
+               cpu_bytes=1 << 46).size(decls, 0)
+
+    exe_cfg = {
+        "spec.algorithm": "", "spec.num_steps": 3, "spec.eagle_topk": 1,
+        "spec.num_draft_tokens": 4, "spec.async_overlap": False,
+    }
+    plans = type("Plans", (), {"get": lambda _s, _k: object(), "required": False, "buckets": lambda _s, _p: []})()
+
+    def make_model(kv_cap: int) -> Any:
+        store = type("Store", (), {"capacity": lambda _s: kv_cap})()
+        return type("M", (), {"assembly": Assembly([], decls[:1], []), "backends": {}, "stores": {"kv.paged": store}})()
+
+    ok_ctx = _FakeCtx({
+        "model@1": _proxy("model@1", make_model(max_pages)),
+        "worker.batch@1": _proxy("worker.batch@1", _FakeBatch()),
+        "plan@1": _proxy("plan@1", plans),
+        "layers.sampler@1": _proxy("layers.sampler@1", _SamplerStub()),
+    })
+    ExecutorUnit(ok_ctx, exe_cfg)
+    assert cast(PyTorchExecutor, ok_ctx.provided["executor@1"]).capacity().items == {"kv.paged": max_pages}
+
+    bad_ctx = _FakeCtx({
+        "model@1": _proxy("model@1", make_model(max_pages + 1)),
+        "worker.batch@1": _proxy("worker.batch@1", _FakeBatch()),
+        "plan@1": _proxy("plan@1", plans),
+        "layers.sampler@1": _proxy("layers.sampler@1", _SamplerStub()),
+    })
+    with pytest.raises(ValueError, match="int32 slot limit"):
+        ExecutorUnit(bad_ctx, exe_cfg)
+
+    # Direct PyTorchExecutor construction (without capacity_limits) also enforces batch paged geometry.
+    direct_batch = RealPersistentBatch(TorchEagerPlatform(), max_rows=2, max_context_len=32, page_size=16)
+    ok_store = type("Store", (), {"capacity": lambda _s: max_pages})()
+    bad_store = type("Store", (), {"capacity": lambda _s: max_pages + 1})()
+    direct_exe = PyTorchExecutor(TorchEagerPlatform(), direct_batch, cast(Any, plans), _SamplerStub(),
+                                 {"kv.paged": ok_store})
+    assert direct_exe.capacity().items == {"kv.paged": max_pages}
+    with pytest.raises(ValueError, match="int32 slot limit"):
+        PyTorchExecutor(TorchEagerPlatform(), direct_batch, cast(Any, plans), _SamplerStub(),
+                        {"kv.paged": bad_store})
+    bad_slot_store = type("Store", (), {"capacity": lambda _s: 1 << 31})()
+    with pytest.raises(ValueError, match="int32 slot limit"):
+        PyTorchExecutor(TorchEagerPlatform(), direct_batch, cast(Any, plans), _SamplerStub(),
+                        {"s.slots": bad_slot_store}, capacity_limits={"s.slots": 1 << 31})
+    with pytest.raises(ValueError, match="non-negative"):
+        PyTorchExecutor(TorchEagerPlatform(), direct_batch, cast(Any, plans), _SamplerStub(),
+                        {"s.slots": ok_store}, capacity_limits={"s.slots": -1})
+    direct_batch.free()
+
+
 def test_dynamic_runtime_probing_and_deploy_helpers(tmp_path: Path) -> None:
     """Package runtime probing is data-driven and deploy CLI helpers are model-agnostic."""
     pkg = PackageManifest(

@@ -88,10 +88,20 @@ class RequestState:
     last_active: float = field(default_factory=time.monotonic)
 
 
+class _PauseLatch:
+    """Episode-scoped pause flag for callback-only ``FrontendManager`` callers without ``resume_seq``."""
+
+    __slots__ = ("active",)
+
+    def __init__(self, active: bool) -> None:
+        self.active = active
+
+
 class FrontendManager:
     def __init__(self, model: str, tokenizer: Tokenizer, detokenizer: Detokenizer, channel: Channel,
                  identity: Callable[[], str], *, max_tokens: int = 4096, max_requests: int = 1024,
-                 response_timeout_s: float = 120.0, paused: Callable[[], bool] = lambda: False) -> None:
+                 response_timeout_s: float = 120.0, paused: Callable[[], bool] = lambda: False,
+                 resume_seq: Callable[[], int] | None = None) -> None:
         self.model, self.tokenizer, self.detokenizer, self.channel = model, tokenizer, detokenizer, channel
         self._model_json = json.dumps(model, ensure_ascii=False)
         self.identity, self.max_tokens, self.max_requests = identity, max_tokens, max_requests
@@ -109,10 +119,14 @@ class FrontendManager:
         self.gate: str | None = None
         """Closed (the change's mode) while a change empties the engine: new requests are turned away."""
         self.paused = paused
-        self.built_paused = paused()
+        self._resume_seq = resume_seq
+        is_paused = bool(paused())
+        self.built_paused = is_paused
         """Built while its process was paused: by a change's Execute, which reloads this unit (or at
         start). The drain closed the instance this one replaces; this one stays closed until the
         process resumes, after the change committed or was undone (Codex, #42)."""
+        self._closed_until_resume: int | None = resume_seq() if (resume_seq is not None and is_paused) else None
+        self._paused_latch = _PauseLatch(resume_seq is None and is_paused)
         self.entering = 0
         """Requests between the gate and ``states``: a change that closes the gate waits for them too."""
 
@@ -120,9 +134,26 @@ class FrontendManager:
         return len(self.states) + self.entering
 
     def closed(self) -> bool:
-        if self.built_paused and not self.paused():
-            self.built_paused = False  # resumed once: later pauses are of changes that keep it
-        return self.gate is not None or self.built_paused
+        if self.gate is not None:
+            return True
+        if self._resume_seq is not None:
+            until = self._closed_until_resume
+            return until is not None and self.paused() and self._resume_seq() == until
+        latch = self._paused_latch
+        if not latch.active:
+            return False
+        if not self.paused():
+            latch.active = False
+            return False
+        return True
+
+    def end_drain(self) -> None:
+        """Finish a drain cycle while keeping pause protection bound to the current pause episode."""
+        if self._resume_seq is not None:
+            self._closed_until_resume = self._resume_seq() if self.paused() else None
+        else:
+            self._paused_latch = _PauseLatch(bool(self.paused()))
+        self.gate = None
 
     async def start(self) -> None:
         gc.set_threshold(100_000, 50, 50)
@@ -146,6 +177,10 @@ class FrontendManager:
         while True:
             limit = self.response_timeout_s
             await asyncio.sleep(min(0.25, max(0.02, limit * 0.25)))
+            if self._resume_seq is None:
+                latch = self._paused_latch
+                if latch.active and not self.paused():
+                    latch.active = False
             now = time.monotonic()
             self._now_sec = int(time.time())
             for uid, state in list(self.states.items()):
@@ -498,7 +533,15 @@ class Gate:
                            "or with --force.")
 
     def commit(self) -> None:
-        self.manager.gate = None
+        end_drain = getattr(self.manager, "end_drain", None)
+        if end_drain is not None:
+            end_drain()
+        else:
+            self.manager.gate = None
 
     def abort(self) -> None:
-        self.manager.gate = None
+        end_drain = getattr(self.manager, "end_drain", None)
+        if end_drain is not None:
+            end_drain()
+        else:
+            self.manager.gate = None

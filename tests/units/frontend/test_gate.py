@@ -93,6 +93,106 @@ def test_a_frontend_built_while_its_process_is_paused_stays_closed_until_it_resu
         scheduler.close()
 
 
+@pytest.mark.covers(edges=("ctrl",), kinds=("logic", "framework"))
+def test_a_retained_frontend_stays_closed_after_local_commit_or_abort_until_resume() -> None:
+    """When a draining change retains ``frontend.http`` in place, ``Gate.commit()`` and ``Gate.abort()``
+    run while ``control.paused`` is still true, before global ``Resume`` (or while frozen after a peer
+    commit failure). The gate must stay closed until the process actually resumes, yet a subsequent
+    live-only pause after ``Resume`` (even with zero intervening HTTP requests) must stay open."""
+    scheduler = ScriptScheduler()
+    f = Frontend(scheduler, paused=False)
+    try:
+        g = gate(f)
+        with httpx.Client(base_url=f.url, timeout=10) as client:
+            assert complete(client).status_code == 200
+
+            # Drain -> Pause -> local Commit (still paused before Resume): must reject with 503.
+            g.start_drain({"mode": "wait"})
+            assert g.drained()
+            f.control.paused = True
+            g.commit()
+            r = complete(client)
+            assert r.status_code == 503 and r.headers["retry-after"] == "1"
+
+            # Global Resume clears paused, then an immediate live-only pause happens with NO request
+            # in between: the live-only pause must still serve 200.
+            f.control.paused = False
+            f.control.paused = True
+            assert complete(client).status_code == 200
+            f.control.paused = False
+            assert complete(client).status_code == 200
+
+            # Drain -> Pause -> local Abort (still paused before Resume): must also reject until Resume,
+            # and an immediate live-only pause after Resume with zero intervening requests must serve 200.
+            g.start_drain({"mode": "wait"})
+            f.control.paused = True
+            g.abort()
+            r_abort = complete(client)
+            assert r_abort.status_code == 503 and r_abort.headers["retry-after"] == "1"
+            f.control.paused = False
+            f.control.paused = True
+            assert complete(client).status_code == 200
+            f.control.paused = False
+
+            # Drain aborted before Pause (paused is false), followed by an undrained pause with no
+            # intervening request, must stay open.
+            g.start_drain({"mode": "wait"})
+            g.abort()
+            f.control.paused = True
+            assert complete(client).status_code == 200
+    finally:
+        f.close()
+        scheduler.close()
+
+
+@pytest.mark.covers(edges=("ctrl",), kinds=("logic",))
+def test_callback_only_frontend_manager_clears_idle_pause_latch_without_stale_reopen() -> None:
+    """Callback-only ``FrontendManager`` callers (without ``resume_seq``) clear an idle post-resume
+    latch via episode-scoped ``_PauseLatch`` objects that cannot clobber a newer drain episode."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from frontend.detok.unit import Detokenizer
+    from frontend.http.api import FrontendManager, Gate
+    from tests.units.frontend.support import ByteTokenizer
+
+    state = {"paused": False}
+    channel: Any = SimpleNamespace(incarnation=0, start=lambda: asyncio.sleep(0), close=lambda: asyncio.sleep(0),
+                                   receive=lambda: asyncio.sleep(3600), send=lambda _r: asyncio.sleep(0, result=0))
+    tok = ByteTokenizer()
+    m = FrontendManager("toy", tok, Detokenizer(tok), channel, lambda: "v1",
+                        response_timeout_s=0.08, paused=lambda: state["paused"])
+    g = Gate(m)
+
+    # Drain -> Pause -> Commit -> Resume -> watchdog tick while idle -> live-only Pause stays open.
+    g.start_drain({"mode": "wait"})
+    state["paused"] = True
+    g.commit()
+    assert m.closed()
+    old_latch = m._paused_latch
+    state["paused"] = False
+
+    async def one_watchdog_tick() -> None:
+        task = asyncio.create_task(m._watchdog())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(one_watchdog_tick())
+    state["paused"] = True
+    assert not m.closed()
+
+    # A stale write to ``old_latch`` after a new drain episode cannot reopen the new latch.
+    g.start_drain({"mode": "wait"})
+    g.commit()
+    assert m.closed() and m._paused_latch is not old_latch
+    old_latch.active = False
+    assert m.closed()
+
+
 def test_a_request_a_change_ended_is_a_503_however_the_drains_were_ordered() -> None:
     """The scheduler may end it before this frontend closed its gate (Codex, #42): the error itself
     says it was the change's doing, and the client is told to retry."""

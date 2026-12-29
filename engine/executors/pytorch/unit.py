@@ -29,7 +29,7 @@ this unit is loaded; the worker loop lets it work through ``poll_cache`` and ``q
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -39,6 +39,7 @@ from core.contracts.cache import HostCache
 from core.contracts.columns import Column
 from core.contracts.plan import AsyncSpecBatch, BlockDrafter, Plan, PlanKey, PlanService, SpecDecodeContext, SpecPlugin
 from core.contracts.records import BatchPlan, Capacity, Resync, RowDelta, Sampled, StateOps, StepStats
+from core.contracts.state import StateDecl
 from core.contracts.storage import StoreAttachContext, StoreAttachment
 from executors.pytorch.spec import Speculative, spec_draft_tokens
 from platforms.base import StaleGraph
@@ -47,6 +48,59 @@ from unit.runtime.proxy import ServiceProxy, provision_of
 
 def _unwrap(obj: Any) -> Any:
     return provision_of(obj).target() if isinstance(obj, ServiceProxy) else obj
+
+
+def state_capacity_limits(states: Sequence[StateDecl]) -> dict[str, int]:
+    """Per-kind ``int32`` physical slot capacity bounds derived from ``StateDecl`` geometry."""
+    by_kind: dict[str, list[StateDecl]] = {}
+    for d in states:
+        by_kind.setdefault(d.kind, []).append(d)
+    limits: dict[str, int] = {}
+    for kind, decls in by_kind.items():
+        first = decls[0]
+        if any((d.kind, d.lifetime, d.tokens_per_item) != (first.kind, first.lifetime, first.tokens_per_item)
+               for d in decls):
+            raise ValueError(f"layers sharing state kind {kind!r} must use the same item geometry")
+        width = 1 if first.lifetime == "slot" else first.tokens_per_item
+        if width <= 0:
+            raise ValueError(f"state kind {kind!r} needs a positive item width")
+        limit = (1 << 31) // width - 1
+        if limit < 1:
+            raise ValueError(f"state kind {kind!r} item width {width} exceeds the int32 slot limit")
+        limits[kind] = limit
+    return limits
+
+
+def validate_store_capacities(stores: Mapping[str, Any], limits: Mapping[str, int]) -> dict[str, int]:
+    default_limit = (1 << 31) - 1
+    capacities: dict[str, int] = {}
+    for kind, store in stores.items():
+        cap = int(store.capacity())
+        limit = min(limits.get(kind, default_limit), default_limit)
+        if cap < 0 or cap > limit:
+            raise ValueError(f"{kind} store capacity {cap} exceeds the int32 slot limit [0, {limit}]")
+        capacities[kind] = cap
+    return capacities
+
+
+def _effective_capacity_limits(batch: Any, explicit: Mapping[str, int] | None = None) -> dict[str, int]:
+    default_limit = (1 << 31) - 1
+    limits: dict[str, int] = {}
+    page_size = int(getattr(batch, "page_size", 0) or 0)
+    paged_kinds = getattr(batch, "paged_kinds", ()) or ()
+    if page_size > 0:
+        paged_limit = (1 << 31) // page_size - 1
+        if paged_limit < 1:
+            raise ValueError(f"batch page_size={page_size} exceeds the int32 slot limit")
+        for kind in paged_kinds:
+            limits[str(kind)] = min(paged_limit, default_limit)
+    if explicit is not None:
+        for kind, limit in explicit.items():
+            if limit < 0:
+                raise ValueError(f"{kind} capacity limit {limit} must be non-negative")
+            clamped = min(limit, default_limit)
+            limits[kind] = min(limits[kind], clamped) if kind in limits else clamped
+    return limits
 
 
 def on_device(values: torch.Tensor, device: torch.device) -> torch.Tensor:
@@ -169,7 +223,10 @@ class PyTorchExecutor:
                  spec: Speculative | None = None, idle: Callable[[], None] | None = None,
                  stepped: Callable[[], None] | None = None, cache: HostCache | StoreAttachment | None = None,
                  *, spec_plugin: SpecPlugin | None = None,
-                 spec_track_kinds: Sequence[str] | None = None) -> None:
+                 spec_track_kinds: Sequence[str] | None = None,
+                 capacity_limits: Mapping[str, int] | None = None) -> None:
+        self._capacity_limits = dict(capacity_limits) if capacity_limits is not None else {}
+        validate_store_capacities(stores, _effective_capacity_limits(batch, self._capacity_limits))
         self.platform, self.batch, self.plans, self.sampler, self.stores = platform, batch, plans, sampler, stores
         self.cache = cache
         """The host tier of the prefix cache (``state.host_cache@1``), attached to ``stores``."""
@@ -238,7 +295,7 @@ class PyTorchExecutor:
         return Mark(device, ev)
 
     def capacity(self) -> Capacity:
-        return Capacity({kind: store.capacity() for kind, store in self.stores.items()})
+        return Capacity(validate_store_capacities(self.stores, _effective_capacity_limits(self.batch, self._capacity_limits)))
 
     def synchronize(self) -> None:
         self.platform.synchronize(0)
@@ -569,6 +626,7 @@ class Unit:
             )
             ctx.on_config("spec.async_overlap", lambda value, s=spec: setattr(s, "async_overlap", bool(value)))
         spec_track_kinds = tuple(dict.fromkeys(d.kind for d in model.assembly.states if d.lifetime == "slot"))
+        capacity_limits = state_capacity_limits(model.assembly.states)
         eager_idle = getattr(model, "idle", None)
         replay_idle = getattr(plans, "replay_idle", None)
 
@@ -579,7 +637,8 @@ class Unit:
         cache = ctx.get("state.host_cache@1")
         executor = PyTorchExecutor(ctx.platform, batch, plans, sampler, stores, spec,
                                    idle if eager_idle is not None else None, getattr(model, "stepped", None), cache,
-                                   spec_plugin=spec_plugin, spec_track_kinds=spec_track_kinds)
+                                   spec_plugin=spec_plugin, spec_track_kinds=spec_track_kinds,
+                                   capacity_limits=capacity_limits)
         if cache is not None:
             if isinstance(_unwrap(cache), StoreAttachment):
                 attach_ctx = StoreAttachContext(stores, model.assembly.states, executor.synchronize)

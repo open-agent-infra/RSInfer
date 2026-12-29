@@ -13,7 +13,6 @@ import time
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, cast
 
 import msgspec
@@ -196,6 +195,27 @@ class FakeSupervisor:
         self._thread.join(5)
 
 
+class _FakeControl:
+    """``proc.control@1`` stand-in tracking ``paused`` and ``resume_seq`` like ``ProcessHost``."""
+
+    def __init__(self, identity: Identity, address: str, paused: bool) -> None:
+        self.identity = identity
+        self.address = address
+        self._paused = bool(paused)
+        self.resume_seq = 0
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    @paused.setter
+    def paused(self, value: bool) -> None:
+        flag = bool(value)
+        if self._paused and not flag:
+            self.resume_seq += 1
+        self._paused = flag
+
+
 class Frontend:
     """The real frontend units in a unit runtime, with the host services they use."""
 
@@ -221,8 +241,7 @@ class Frontend:
         self.channels = Channels(self.zctx, local=proc.host, bind=BIND, tun=TUN, allocate=lambda name: name,
                                  lookup=lambda p, name: None, publish=self.published.__setitem__)
         self.runtime = UnitRuntime(proc)
-        self.control = SimpleNamespace(identity=Identity("v1"), address=supervisor.address if supervisor is not None else "",
-                                       paused=paused)
+        self.control = _FakeControl(Identity("v1"), supervisor.address if supervisor is not None else "", paused)
         """``proc.control@1``; ``paused``: the process is paused (a change's Execute, or before it started)."""
         self.runtime.provide_host("proc.control@1", self.control)
         self.runtime.provide_host("proc.streams@1", self.channels)

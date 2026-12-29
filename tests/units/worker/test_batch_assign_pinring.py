@@ -844,3 +844,68 @@ def test_ring_growth_sync_or_query_failure_preserves_strong_references_on_curren
     all_held2_after = [*batch2._upload_rings.values(), *batch2._retired_rings, *batch2._quarantined_rings]
     assert r0 in all_held2_after and r1 in all_held2_after and r2 in all_held2_after
     assert len(batch2.allocated) >= 2 and "req_to_token" in batch2.tensors
+
+
+@pytest.mark.covers(edges=("data", "state"), kinds=("state",))
+@pytest.mark.parametrize("fast_ring", [False, True])
+@pytest.mark.parametrize("triton_all", [False, True])
+def test_int32_slot_overflow_and_unreferenced_csr_padding_are_checked_before_mutating_rows(
+    fast_ring: bool, triton_all: bool
+) -> None:
+    """Highest representable page/slot IDs write exact ``INT32_MAX`` slots across both fallback and
+    device-expand paths, unreferenced ``i64`` CSR padding is ignored, and out-of-range ``i32``/``i64``
+    IDs fail before mutating ``rows``."""
+    page_size = 16
+    max_pages = (1 << 31) // page_size - 1
+    max_pid = max_pages - 1
+    max_sid = (1 << 31) - 2
+
+    platform = TorchEagerPlatform()
+    batch = PersistentBatch(platform, max_rows=4, max_context_len=1088, page_size=page_size)
+    batch.set_fast_assign_ring(fast_ring)
+    batch.set_triton_all_page_assign(triton_all)
+    batch._assign_pages_fn = _emulate_triton_assign_pages
+    batch._copy_event_factory = lambda: _FakeEvent(passed=True)
+    batch._consume_event_factory = lambda: _FakeEvent(passed=True)
+
+    sp = SamplingParams(temperature=0.0, top_k=1)
+    # 1. Small 2-page padded i64 assignment (len=4 < 64 -> exercises PyTorch fallback when triton_all=False).
+    small_padded_i64 = Column.of("i64", [(1 << 40), 10, max_pid, -(1 << 40)])
+    kv_small = StateAssign("kv.paged", Column.of("i32", [2]), Column.of("i32", [1, 3]), small_padded_i64)
+    # 2. 64-page padded i64 assignment (enters device-expand even when triton_all=False).
+    valid_pages = [*([10] * 63), max_pid]
+    padded_i64 = Column.of("i64", [(1 << 40), *valid_pages, -(1 << 40)])
+    kv_ok = StateAssign("kv.paged", Column.of("i32", [0]), Column.of("i32", [1, 65]), padded_i64)
+    slot_ok = StateAssign("swa.slots", Column.of("i64", [0]), Column.of("i64", [0, 1]), Column.of("i64", [max_sid]))
+    batch.apply(
+        RowDelta([AddedRow(0, 10, sp), AddedRow(2, 20, sp)], Column.of("i32", []), full=True),
+        StateOps(assign=[kv_small, kv_ok, slot_ok], copy=[], track=[]),
+    )
+
+    r2t = batch.binding.buffers()["req_to_token"]
+    assert r2t[3, page_size:2 * page_size].tolist()[-1] == (1 << 31) - 1
+    last_page_slots = r2t[1, 63 * page_size:64 * page_size].tolist()
+    assert last_page_slots[-1] == (1 << 31) - 1
+    assert int(batch.binding.buffers()["slots.swa.slots"][1].item()) == (1 << 31) - 1
+    if not triton_all:
+        assert batch._kv_fallback_calls == 1 and batch._kv_triton_calls == 1
+
+    # Overflowing paged i32 (max_pid + 1), paged i64, negative pid, and overflowing slot id
+    # must all fail in _within_limits before mutating batch.rows.
+    bad_cases = [
+        StateAssign("kv.paged", Column.of("i32", [1]), Column.of("i32", [0, 1]), Column.of("i32", [max_pid + 1])),
+        StateAssign("kv.paged", Column.of("i32", [1]), Column.of("i32", [0, 64]),
+                    Column.of("i64", [*([0] * 63), 1 << 31])),
+        StateAssign("kv.paged", Column.of("i32", [1]), Column.of("i32", [0, 1]), Column.of("i32", [-1])),
+        StateAssign("swa.slots", Column.of("i32", [1]), Column.of("i32", [0, 1]), Column.of("i32", [max_sid + 1])),
+    ]
+    for bad in bad_cases:
+        with pytest.raises(ValueError, match="int32 slot range"):
+            batch.apply(
+                RowDelta([AddedRow(1, 99, sp)], Column.of("i32", [0]), full=False),
+                StateOps(assign=[bad], copy=[], track=[]),
+            )
+        assert set(batch.rows) == {0, 2} and batch.rows[0].request == 10
+        assert list(batch.ids("kv.paged")[0]) == valid_pages
+
+    batch.free()

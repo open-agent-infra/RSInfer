@@ -146,11 +146,12 @@ def test_a_pool_of_a_billion_items_lists_none_of_them() -> None:
     """A SM100 gives a small model 159 million KV pages. Listing them took seconds in one call that
     held the GIL, the scheduler host's stream heartbeats stopped, and the worker took it for gone:
     the first request ended with "results of rank 0 come from a new producer"."""
-    pool = Pool([PAGES])
+    one_token_pages = StateDecl("kv.paged", 0, {}, "request", tokens_per_item=1)
+    pool = Pool([one_token_pages])
     started = time.perf_counter()
     pool.set_capacity(10 ** 9)
     assert time.perf_counter() - started < 0.5 and len(pool.free) == 10 ** 9 and pool.free.returned == []
-    admitted = pool.admit(7, [], 0, 40, 1)
+    admitted = pool.admit(7, [], 0, 3, 1)
     assert admitted is not None and admitted.items == [10 ** 9 - 1, 10 ** 9 - 2, 10 ** 9 - 3]
     assert pool.check() == []
     pool.retire(1)
@@ -159,5 +160,30 @@ def test_a_pool_of_a_billion_items_lists_none_of_them() -> None:
     pool.set_capacity(2 * 10 ** 9)  # nothing held: again nothing to list
     assert len(pool.free) == 2 * 10 ** 9 and pool.free.returned == [] and pool.check() == []
     with pytest.raises(ValueError, match="shrinks only while it holds nothing"):
-        pool.admit(8, [], 0, 16, 2)
+        pool.admit(8, [], 0, 1, 2)
         pool.set_capacity(10)
+
+
+@pytest.mark.covers(edges=("state", "call"), kinds=("state",))
+def test_pool_and_joint_ledger_enforce_int32_slot_bounds_atomically() -> None:
+    max_pages = (1 << 31) // 16 - 1
+    max_slots = (1 << 31) - 1
+
+    paged_pool = Pool([PAGES])
+    paged_pool.set_capacity(max_pages)
+    first = paged_pool.admit(1, [], 0, 16, 1)
+    assert first is not None and first.items == [max_pages - 1]
+    assert (first.items[0] + 1) * 16 + 15 == (1 << 31) - 1
+
+    with pytest.raises(ValueError, match="int32 slot limit"):
+        Pool([PAGES]).set_capacity(max_pages + 1)
+    with pytest.raises(ValueError, match="int32 slot limit"):
+        Pool([SLOTS]).set_capacity(max_slots + 1)
+    with pytest.raises(ValueError, match="int32 slot limit"):
+        Pool([PAGES]).set_capacity(-1)
+
+    ledger = JointLedger([PAGES, SLOTS])
+    ledger.set_capacity({"kv.paged": 8, "gdn.slots": 4})
+    with pytest.raises(ValueError, match="int32 slot limit"):
+        ledger.set_capacity({"kv.paged": 16, "gdn.slots": max_slots + 1})
+    assert ledger.pools["kv.paged"].capacity == 8 and ledger.pools["gdn.slots"].capacity == 4

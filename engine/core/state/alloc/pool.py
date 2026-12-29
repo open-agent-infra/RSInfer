@@ -89,20 +89,29 @@ class Pool:
         self.slot = first.lifetime == "slot"
         if not self.slot and self.page <= 0:
             raise ValueError("page size must be positive")
+        width = 1 if self.slot else self.page
+        self.max_capacity = (1 << 31) // width - 1
+        if self.max_capacity < 1:
+            raise ValueError(f"{self.kind} item width {width} exceeds the int32 slot limit")
 
     def count(self, tokens: int) -> int:
         return 1 if self.slot else (tokens + self.page - 1) // self.page
+
+    def validate_capacity(self, items: int) -> None:
+        if items < 0 or items > self.max_capacity:
+            raise ValueError(f"{self.kind} capacity {items} exceeds the int32 slot limit [0, {self.max_capacity}]")
+        if (self.holdings or self._by_step or self.releases) and items < self.capacity:
+            raise ValueError("a state pool shrinks only while it holds nothing")
 
     def set_capacity(self, items: int) -> None:
         """The workers' usable items (``Capacity``). It may shrink only while nothing is held: a
         change applies to an empty engine (doc/specs/empty-apply.md), and rebuilding a store there
         can change its size (a new dtype, another holder budget)."""
+        self.validate_capacity(items)
         if not (self.holdings or self._by_step or self.releases):
             # Every item is free, so none needs listing. A free item carries nothing while prefix
             # caching is off (``reusable``); a cache kept in free items would not survive this.
             self.free = Free(items)
-        elif items < self.capacity:
-            raise ValueError("a state pool shrinks only while it holds nothing")
         else:
             self.free.extend(range(self.capacity, items))
         self.capacity = items

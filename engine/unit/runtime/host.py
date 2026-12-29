@@ -154,6 +154,11 @@ class ControlLink:
         its own, which the pause does not stop (doc/specs/empty-apply.md)."""
         return self._host.paused
 
+    @property
+    def resume_seq(self) -> int:
+        """Monotonic count of completed pauses (``paused`` transitions from true to false)."""
+        return self._host.resume_seq
+
     def submit(self, cs: ChangeSet) -> Result[int]:
         h = self._host
         r = h.client.call(h.spec.control, SubmitChange(cs), timeout=h.ipc.rpc_timeout_s)
@@ -218,10 +223,9 @@ class ProcessHost:
         self.identity = spec.identity
         """The identity this process serves; a committed change moves it."""
         self.epoch: Epoch | None = None
-        self.paused = spec.start_paused
-        """Set by the change participant: no ``step()`` while a change executes. Normally set
-        after a successful ``quiesce()``; an undo that fails sets it even when quiesce failed,
-        so it says nothing about work in flight (``settled`` does)."""
+        self._paused = bool(spec.start_paused)
+        self.resume_seq = 0
+        """Incremented whenever ``paused`` transitions from true to false (``Resume``)."""
         self.settled = True
         """No step has been started since the last successful ``quiesce()`` (or ever)."""
         self.stopping = False
@@ -232,6 +236,20 @@ class ProcessHost:
         self.channels = Channels(self.zctx, local=spec.proc.host, bind=spec.bind_address, tun=self.ipc,
                                  allocate=self._allocate_ring, lookup=self._lookup, publish=self._publish)
         self.runtime.provide_host(STREAMS, self.channels)
+
+    @property
+    def paused(self) -> bool:
+        """Set by the change participant: no ``step()`` while a change executes. Normally set
+        after a successful ``quiesce()``; an undo that fails sets it even when quiesce failed,
+        so it says nothing about work in flight (``settled`` does)."""
+        return self._paused
+
+    @paused.setter
+    def paused(self, value: bool) -> None:
+        flag = bool(value)
+        if self._paused and not flag:
+            self.resume_seq += 1
+        self._paused = flag
 
     # ------------------------------------------------------------- startup
 

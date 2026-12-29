@@ -491,3 +491,23 @@ def test_declarative_custom_slot_kind_track_and_snapshot_modes() -> None:
             StateDecl("ring.slots", 1, {"r": ((8, 8), "u8")}, "slot",
                       checkpoint_mode="snapshot", slots_per_request=2),
         ])
+
+
+@pytest.mark.covers(edges=("state", "call"), kinds=("state",))
+def test_radix_ledger_enforces_int32_slot_bounds_atomically() -> None:
+    max_pages = (1 << 31) // PAGE - 1
+    max_slots = (1 << 31) - 1
+
+    led = RadixLedger(DECLS)
+    led.set_capacity({KV: max_pages, GDN: max_slots})
+    admitted = led.admit(1, list(range(PAGE)), PAGE, 1)
+    assert admitted is not None and admitted.items[KV] == [max_pages - 1]
+    assert (admitted.items[KV][0] + 1) * PAGE + (PAGE - 1) == (1 << 31) - 1
+    led.cancel(1, 1)
+
+    led.set_capacity({KV: 32, GDN: 20})
+    with pytest.raises(ValueError, match="int32 slot limit"):
+        led.set_capacity({KV: max_pages + 1, GDN: 20})
+    with pytest.raises(ValueError, match="int32 slot limit"):
+        led.set_capacity({KV: 32, GDN: max_slots + 1})
+    assert led.capacity == {KV: 32, GDN: 20}

@@ -327,6 +327,8 @@ class PersistentBatch:
     _retired_budget_waits: int = 0
 
     def __post_init__(self) -> None:
+        if self.page_size <= 0 or (1 << 31) // self.page_size - 1 < 1:
+            raise ValueError(f"page_size={self.page_size} is outside the positive int32 slot range")
         # +1 padding row at index 0: padded batches read and write there harmlessly.
         self._alloc("req_to_token", (self.max_rows + 1, self.max_pages * self.page_size), "i32")
         self._alloc("last_token", (self.max_rows + 1,), "i64")
@@ -657,6 +659,25 @@ class PersistentBatch:
                     if cur > self.max_pages:
                         raise ValueError(f"row {r} would hold {cur} pages of {self.page_size} tokens, more than "
                                          f"{self.max_context_len} tokens")
+            if r_vals and offsets[-1] > offsets[0]:
+                lo, hi = offsets[0], offsets[-1]
+                width = self.page_size if assign.kind in self.paged_kinds else 1
+                max_cap = (1 << 31) // width - 1
+                if assign.ids.dtype == "u8":
+                    if max_cap <= 256 and max(memoryview(assign.ids.data)[lo:hi]) >= max_cap:
+                        raise ValueError(f"StateAssign({assign.kind}) id outside int32 slot range [0, {max_cap})")
+                elif hi - lo <= 16:
+                    code = "i" if assign.ids.dtype == "i32" else "q"
+                    for val in memoryview(assign.ids.data).cast(code)[lo:hi]:
+                        if val < 0 or val >= max_cap:
+                            raise ValueError(f"StateAssign({assign.kind}) id outside int32 slot range [0, {max_cap})")
+                else:
+                    step = 4 if assign.ids.dtype == "i32" else 8
+                    tdtype = torch.int32 if assign.ids.dtype == "i32" else torch.int64
+                    raw_slice = bytearray(memoryview(assign.ids.data)[lo * step:hi * step])
+                    lo_id, hi_id = torch.frombuffer(raw_slice, dtype=tdtype).aminmax()
+                    if int(lo_id.item()) < 0 or int(hi_id.item()) >= max_cap:
+                        raise ValueError(f"StateAssign({assign.kind}) id outside int32 slot range [0, {max_cap})")
 
     def prepare(self, kinds: Sequence[str]) -> None:
         """Allocate slot tables before capture; never replace an existing table."""
@@ -683,13 +704,19 @@ class PersistentBatch:
 
                 assign_fn = assign_pages
 
+            offsets_v = assign.offsets.values()
+            if len(offsets_v) < 2 or int(offsets_v[0]) == int(offsets_v[-1]):
+                return
             if assign.ids.dtype == "i32":
                 ids_seq: memoryview | array[int] = memoryview(assign.ids.data).cast("i")
                 ids_raw_bytes: bytes | memoryview = assign.ids.data
+                base_offset = 0
             else:
-                ids_seq = array("i", (int(x) for x in assign.ids.values()))
+                lo_v, hi_v = int(offsets_v[0]), int(offsets_v[-1])
+                code = "q" if assign.ids.dtype == "i64" else "B"
+                ids_seq = array("i", memoryview(assign.ids.data).cast(code)[lo_v:hi_v])
                 ids_raw_bytes = memoryview(ids_seq).cast("B")
-            offsets_v = assign.offsets.values()
+                base_offset = lo_v
             packet = array("i")
             longest = 0
             cu = 0
@@ -697,9 +724,10 @@ class PersistentBatch:
                 begin, end = int(offsets_v[i]), int(offsets_v[i + 1])
                 if begin != end:
                     cnt = end - begin
+                    rel_begin = begin - base_offset
                     held = self.rows[int(row)].ids.setdefault(assign.kind, [])
-                    packet.extend((int(row) + 1, len(held), begin, cnt))
-                    held.extend(ids_seq[begin:end])
+                    packet.extend((int(row) + 1, len(held), rel_begin, cnt))
+                    held.extend(ids_seq[rel_begin:rel_begin + cnt])
                     cu += cnt
                     longest = max(longest, cnt)
             if longest:
@@ -731,18 +759,22 @@ class PersistentBatch:
         if not r_list:
             return
         offsets = [int(x) for x in assign.offsets.values()]
-        ids = [int(x) for x in assign.ids.values()]
+        if offsets[0] == offsets[-1]:
+            return
+        lo, hi = offsets[0], offsets[-1]
+        id_code = "i" if assign.ids.dtype == "i32" else ("q" if assign.ids.dtype == "i64" else "B")
+        ids = [int(x) for x in memoryview(assign.ids.data).cast(id_code)[lo:hi]]
         if assign.kind in self.paged_kinds:
             spans: list[tuple[int, int, int]] = []
             packed_pages = array("i")
             raw_i32_contiguous = assign.ids.dtype == "i32" and bool(offsets) and offsets[0] == 0
             cu = 0
             for i, r in enumerate(r_list):
-                a, b = offsets[i], offsets[i + 1]
+                a, b = offsets[i] - lo, offsets[i + 1] - lo
                 cnt = b - a
                 held = self.rows[r].ids.setdefault(assign.kind, [])
                 if cnt > 0:
-                    if a != cu:
+                    if offsets[i] != cu:
                         raw_i32_contiguous = False
                     spans.append(((r + 1) * self.max_pages + len(held), cnt, cu))
                     cu += cnt
@@ -794,7 +826,7 @@ class PersistentBatch:
         self.prepare([assign.kind])
         last_val_by_row: dict[int, int] = {}
         for i, r in enumerate(r_list):
-            a, b = offsets[i], offsets[i + 1]
+            a, b = offsets[i] - lo, offsets[i + 1] - lo
             if b > a:
                 held = self.rows[r].ids.setdefault(assign.kind, [])
                 held.extend(ids[a:b])
