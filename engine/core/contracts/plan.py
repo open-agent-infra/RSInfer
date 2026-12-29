@@ -238,7 +238,8 @@ class DevDraftBackend(Protocol):
 
 
 class DraftGraphLayout(Protocol):
-    """Fixed device buffers a ``DraftChainGraphPlan`` updates in-graph across chain draft steps."""
+    """Fixed device buffers a ``DraftChainGraphPlan`` updates in-graph across chain draft steps.
+    ``out_loc`` must use ``int64`` whenever ``req_to_token`` uses ``int64`` physical slots."""
 
     @property
     def row_indices(self) -> Tensor: ...
@@ -445,11 +446,13 @@ class PersistentBatch(Protocol):
     rebuild happens while paused, after ``quiesce()`` collected every result.
 
     The device tables follow SGLang's ``HybridReqToTokenPool``: ``binding`` holds ``req_to_token``
-    (``[rows + 1, max_context_len]`` token slots of the paged kind, row ``r`` at index ``r + 1``,
-    index 0 the padding row), ``slots.<kind>`` (``[rows + 1]``, the item of each slot kind, as
-    ``req_index_to_mamba_index_mapping``) and ``last_token`` (``[rows + 1]``). Like rows, items are
-    shifted by one: item ``i`` is page ``i + 1`` (token slots ``(i + 1) * page_size + j``) or slot
-    ``i + 1`` of the store, so the padding row's zeros point at the padding items (``StateStore``)."""
+    (``[rows + 1, max_context_len]`` token slots of the paged kind, ``int32`` while physical slots
+    fit in signed 32-bit and ``int64`` above, row ``r`` at index ``r + 1``,
+    index 0 the padding row), ``slots.<kind>`` (``[rows + 1]``, ``int32`` or ``int64``, the item of
+    each slot kind, as ``req_index_to_mamba_index_mapping``) and ``last_token`` (``[rows + 1]``).
+    Like rows, items are shifted by one: item ``i`` is page ``i + 1`` (token slots
+    ``(i + 1) * page_size + j``) or slot ``i + 1`` of the store, so the padding row's zeros point
+    at the padding items (``StateStore``)."""
 
     @property
     def binding(self) -> Binding: ...

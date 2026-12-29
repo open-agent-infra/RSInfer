@@ -70,7 +70,7 @@ def _emulate_triton_assign_pages(
     table: torch.Tensor, packet: torch.Tensor, nrows: int, max_pages: int, page_size: int
 ) -> None:
     """Exact CPU mirror of ``worker.batch.page_assignment._assign`` pointer arithmetic and layout checks."""
-    assert packet.dtype == torch.int32
+    assert packet.dtype in (torch.int32, torch.int64)
     assert packet.ndim == 1 and packet.is_contiguous()
     row_stride = int(table.stride(0))
     flat_table = table.view(-1)
@@ -844,3 +844,159 @@ def test_ring_growth_sync_or_query_failure_preserves_strong_references_on_curren
     all_held2_after = [*batch2._upload_rings.values(), *batch2._retired_rings, *batch2._quarantined_rings]
     assert r0 in all_held2_after and r1 in all_held2_after and r2 in all_held2_after
     assert len(batch2.allocated) >= 2 and "req_to_token" in batch2.tensors
+
+
+@pytest.mark.covers(edges=("data", "state"), kinds=("state",))
+@pytest.mark.parametrize("fast_ring", [False, True])
+@pytest.mark.parametrize("triton_all", [False, True])
+def test_int64_page_and_slot_promotion_across_fallback_and_device_expand_paths(
+    fast_ring: bool, triton_all: bool
+) -> None:
+    """Tables stay ``int32`` while slots fit in ``int32``, dynamically promote to ``int64``
+    (preserving active rows) when ``(pid + 1) * page_size`` or ``sid + 1`` exceeds ``int32`` or
+    when IDs exceed ``INT32_MAX``, and reject negative or ``int64``-overflowing IDs pre-mutation."""
+    page_size = 16
+    i32_overflow_pid = (1 << 31) // page_size  # fits in i32 wire column, physical slots >= 2^31
+    i32_overflow_sid = (1 << 31) - 1  # fits in i32 wire column, sid + 1 == 2^31
+    huge_pid = 3_000_000_000  # exceeds INT32_MAX -> requires i64 packet/upload
+    max_i64_pages = (1 << 63) // page_size - 1
+    max_i64_pid = max_i64_pages - 1
+    max_i64_sid = (1 << 63) - 2
+
+    platform = TorchEagerPlatform()
+    batch = PersistentBatch(platform, max_rows=4, max_context_len=1120, page_size=page_size)
+    batch.set_fast_assign_ring(fast_ring)
+    batch.set_triton_all_page_assign(triton_all)
+    batch._assign_pages_fn = _emulate_triton_assign_pages
+    batch._copy_event_factory = lambda: _FakeEvent(passed=True)
+    batch._consume_event_factory = lambda: _FakeEvent(passed=True)
+
+    sp = SamplingParams(temperature=0.0, top_k=1)
+    # Step 1: small i32 assignments keep both req_to_token and slots.swa.slots in torch.int32.
+    batch.apply(
+        RowDelta([AddedRow(0, 10, sp)], Column.of("i32", []), full=True),
+        StateOps(assign=[
+            StateAssign("kv.paged", Column.of("i32", [0]), Column.of("i32", [0, 2]), Column.of("i32", [2, 3])),
+            StateAssign("swa.slots", Column.of("i32", [0]), Column.of("i32", [0, 1]), Column.of("i32", [4])),
+        ]),
+    )
+    assert batch.binding.buffers()["req_to_token"].dtype == torch.int32
+    assert batch.binding.buffers()["slots.swa.slots"].dtype == torch.int32
+    gen_before = batch.binding.generation
+
+    # Step 2: i32 IDs whose physical slots exceed INT32_MAX promote both tables to torch.int64
+    # while preserving row 0's already-written entries.
+    batch.apply(
+        RowDelta([AddedRow(1, 20, sp)], Column.of("i32", []), full=False),
+        StateOps(assign=[
+            StateAssign("kv.paged", Column.of("i32", [1]), Column.of("i32", [0, 1]),
+                        Column.of("i32", [i32_overflow_pid])),
+            StateAssign("swa.slots", Column.of("i32", [1]), Column.of("i32", [0, 1]),
+                        Column.of("i32", [i32_overflow_sid])),
+        ]),
+    )
+    r2t = batch.binding.buffers()["req_to_token"]
+    swa = batch.binding.buffers()["slots.swa.slots"]
+    assert r2t.dtype == torch.int64 and swa.dtype == torch.int64
+    assert batch.binding.generation > gen_before
+    # Row 0's earlier entries survived the i32 -> i64 promotion intact.
+    assert r2t[1, :2 * page_size].tolist() == list(range(3 * 16, 4 * 16)) + list(range(4 * 16, 5 * 16))
+    assert int(swa[1].item()) == 5
+    # Row 1 wrote exact 64-bit physical slots >= 2^31.
+    assert r2t[2, :page_size].tolist() == list(
+        range((i32_overflow_pid + 1) * page_size, (i32_overflow_pid + 2) * page_size)
+    )
+    assert int(swa[2].item()) == 1 << 31
+
+    # Step 3: i64 IDs > INT32_MAX up to INT64_MAX across both <64 fallback and >=64 device-expand,
+    # flanked by unreferenced CSR padding outside [offsets[0]:offsets[-1]].
+    small_i64 = Column.of("i64", [-(1 << 62), huge_pid, max_i64_pid, (1 << 62)])
+    large_pages = [*([huge_pid] * 63), max_i64_pid]
+    large_i64 = Column.of("i64", [-(1 << 62), *large_pages, (1 << 62)])
+    batch.apply(
+        RowDelta([AddedRow(2, 30, sp), AddedRow(3, 40, sp)], Column.of("i32", []), full=False),
+        StateOps(assign=[
+            StateAssign("kv.paged", Column.of("i32", [2]), Column.of("i32", [1, 3]), small_i64),
+            StateAssign("kv.paged", Column.of("i32", [3]), Column.of("i32", [1, 65]), large_i64),
+            StateAssign("swa.slots", Column.of("i64", [2]), Column.of("i64", [0, 1]),
+                        Column.of("i64", [max_i64_sid])),
+        ]),
+    )
+    r2t = batch.binding.buffers()["req_to_token"]
+    assert int(r2t[3, 0].item()) == (huge_pid + 1) * page_size
+    assert int(r2t[3, 2 * page_size - 1].item()) == (1 << 63) - 1
+    assert int(r2t[4, 64 * page_size - 1].item()) == (1 << 63) - 1
+    assert int(batch.binding.buffers()["slots.swa.slots"][3].item()) == (1 << 63) - 1
+    if not triton_all:
+        assert batch._kv_fallback_calls >= 1 and batch._kv_triton_calls >= 1
+
+    # Step 4: negative IDs and int64-overflowing IDs fail in _within_limits before mutating rows.
+    bad_cases = [
+        StateAssign("kv.paged", Column.of("i32", [0]), Column.of("i32", [0, 1]), Column.of("i32", [-1])),
+        StateAssign("kv.paged", Column.of("i32", [0]), Column.of("i32", [0, 1]),
+                    Column.of("i64", [max_i64_pid + 1])),
+        StateAssign("swa.slots", Column.of("i32", [0]), Column.of("i32", [0, 1]),
+                    Column.of("i64", [max_i64_sid + 1])),
+    ]
+    for bad in bad_cases:
+        with pytest.raises(ValueError, match="int64 slot range"):
+            batch.apply(
+                RowDelta([AddedRow(0, 999, sp)], Column.of("i32", [1]), full=False),
+                StateOps(assign=[bad]),
+            )
+        assert set(batch.rows) == {0, 1, 2, 3} and batch.rows[0].request == 10
+
+    # Step 5: StateTrack and StateCopy (including track-only/copy-only calls) reject invalid IDs pre-mutation.
+    from core.contracts.records import StateCopy, StateTrack
+
+    for bad_ops in (
+        StateOps(track=[StateTrack("swa.slots", Column.of("i32", [0]), Column.of("i32", [-1]), Column.of("i32", [16]))]),
+        StateOps(track=[StateTrack("swa.slots", Column.of("i32", [0]), Column.of("i64", [max_i64_sid + 1]),
+                                   Column.of("i32", [16]))]),
+        StateOps(copy=[StateCopy("swa.slots", "before", Column.of("i32", [-1]), Column.of("i32", [0]))]),
+        StateOps(copy=[StateCopy("kv.paged", "after", Column.of("i32", [0]), Column.of("i64", [max_i64_pid + 1]))]),
+    ):
+        with pytest.raises(ValueError, match="int64 slot range"):
+            batch.apply(RowDelta(), bad_ops)
+        with pytest.raises(ValueError, match="int64 slot range"):
+            batch.apply(RowDelta([AddedRow(0, 888, sp)], full=True), bad_ops)
+        assert set(batch.rows) == {0, 1, 2, 3} and batch.rows[0].request == 10
+
+    # Step 6: Idle demotion back to int32 (same kind and switched paged kind) and prepare_spec exception safety.
+    batch.apply(RowDelta([], full=True), StateOps())
+    assert not batch.rows
+    batch.ensure_capacity("kv.paged", 64)
+    batch.ensure_capacity("swa.slots", 64)
+    assert batch.binding.buffers()["req_to_token"].dtype == torch.int32
+    assert batch.binding.buffers()["slots.swa.slots"].dtype == torch.int32
+
+    batch.ensure_capacity("kv.paged", 3 * 10 ** 9)
+    assert batch.binding.buffers()["req_to_token"].dtype == torch.int64
+    batch.register_paged("kv.small")
+    batch.ensure_capacity("kv.small", 8)
+    assert batch.binding.buffers()["req_to_token"].dtype == torch.int32
+    batch.ensure_capacity("kv.small", 3 * 10 ** 9)
+    assert batch.binding.buffers()["req_to_token"].dtype == torch.int64
+    batch.set_paged_kinds([])
+    assert batch.binding.buffers()["req_to_token"].dtype == torch.int32
+
+    batch.prepare_spec(4, 8, "f32")
+    spec_gen = batch.binding.generation
+    orig_drafts = batch.binding.buffers()["spec.drafts"]
+    orig_alloc = platform.alloc
+
+    def fail_hidden_alloc(dev: int, stream: int, *, shape: tuple[int, ...], dtype: str) -> Any:
+        if dtype == "bf16":
+            raise MemoryError("simulated hidden alloc failure")
+        return orig_alloc(dev, stream, shape=shape, dtype=dtype)
+
+    platform.alloc = fail_hidden_alloc  # type: ignore[method-assign]
+    try:
+        with pytest.raises(MemoryError, match="simulated hidden alloc failure"):
+            batch.prepare_spec(5, 8, "bf16")
+    finally:
+        platform.alloc = orig_alloc  # type: ignore[method-assign]
+    assert batch.spec == (4, 8, "f32") and batch.binding.generation == spec_gen
+    assert batch.binding.buffers()["spec.drafts"] is orig_drafts
+
+    batch.free()

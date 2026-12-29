@@ -161,3 +161,55 @@ def test_a_pool_of_a_billion_items_lists_none_of_them() -> None:
     with pytest.raises(ValueError, match="shrinks only while it holds nothing"):
         pool.admit(8, [], 0, 16, 2)
         pool.set_capacity(10)
+
+
+@pytest.mark.covers(edges=("state", "call", "data"), kinds=("state", "logic"))
+def test_pool_joint_ledger_and_scheduler_columns_support_int64_items() -> None:
+    from core.sched.loop import _id_column, _id_ragged
+
+    max_i64_pages = (1 << 63) // 16 - 1
+    max_i64_slots = (1 << 63) - 1
+
+    # Capacities exceeding int32 physical slots (and > INT32_MAX item IDs) succeed cleanly.
+    paged_pool = Pool([PAGES])
+    paged_pool.set_capacity(3 * 10 ** 9)
+    first = paged_pool.admit(1, [], 0, 16, 1)
+    assert first is not None and first.items == [3 * 10 ** 9 - 1]
+
+    paged_pool.cancel(1, 1)
+    paged_pool.set_capacity(max_i64_pages)
+    edge = paged_pool.admit(2, [], 0, 16, 1)
+    assert edge is not None and (edge.items[0] + 1) * 16 + 15 == (1 << 63) - 1
+
+    with pytest.raises(ValueError, match="int64 slot limit"):
+        Pool([PAGES]).set_capacity(max_i64_pages + 1)
+    with pytest.raises(ValueError, match="int64 slot limit"):
+        Pool([SLOTS]).set_capacity(max_i64_slots + 1)
+    with pytest.raises(ValueError, match="int64 slot limit"):
+        Pool([PAGES]).set_capacity(-1)
+
+    # JointLedger validates all kinds atomically before mutating any pool.
+    ledger = JointLedger([PAGES, SLOTS])
+    ledger.set_capacity({"kv.paged": 8, "gdn.slots": 4})
+    with pytest.raises(ValueError, match="int64 slot limit"):
+        ledger.set_capacity({"kv.paged": 16, "gdn.slots": max_i64_slots + 1})
+    assert ledger.pools["kv.paged"].capacity == 8 and ledger.pools["gdn.slots"].capacity == 4
+
+    # Busy-pool growth to max_i64 uses compact range segments without materializing billion-item lists.
+    assert ledger.admit(9, [], 16, 1) is not None
+    ledger.set_capacity({"kv.paged": max_i64_pages, "gdn.slots": max_i64_slots})
+    grown_admit = ledger.admit(10, [], 16, 2)
+    assert grown_admit is not None
+    assert grown_admit.items["kv.paged"] == [max_i64_pages - 1]
+    assert grown_admit.items["gdn.slots"] == [max_i64_slots - 1]
+    assert ledger.check() == []
+
+    # Scheduler wire columns stay i32 up to INT32_MAX and switch to i64 above INT32_MAX.
+    assert _id_column([0, (1 << 31) - 1]).dtype == "i32"
+    col64 = _id_column([0, 1 << 31])
+    assert col64.dtype == "i64" and list(col64.values()) == [0, 1 << 31]
+    _, flat32 = _id_ragged([[1, 2], [(1 << 31) - 1]])
+    assert flat32.dtype == "i32"
+    offs64, flat64 = _id_ragged([[1, 2], [3 * 10 ** 9]])
+    assert offs64.dtype == "i32" and flat64.dtype == "i64"
+    assert list(flat64.values()) == [1, 2, 3 * 10 ** 9]

@@ -29,7 +29,7 @@ this unit is loaded; the worker loop lets it work through ``poll_cache`` and ``q
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -39,6 +39,7 @@ from core.contracts.cache import HostCache
 from core.contracts.columns import Column
 from core.contracts.plan import AsyncSpecBatch, BlockDrafter, Plan, PlanKey, PlanService, SpecDecodeContext, SpecPlugin
 from core.contracts.records import BatchPlan, Capacity, Resync, RowDelta, Sampled, StateOps, StepStats
+from core.contracts.state import StateDecl
 from core.contracts.storage import StoreAttachContext, StoreAttachment
 from executors.pytorch.spec import Speculative, spec_draft_tokens
 from platforms.base import StaleGraph
@@ -47,6 +48,64 @@ from unit.runtime.proxy import ServiceProxy, provision_of
 
 def _unwrap(obj: Any) -> Any:
     return provision_of(obj).target() if isinstance(obj, ServiceProxy) else obj
+
+
+def state_capacity_limits(states: Sequence[StateDecl]) -> dict[str, int]:
+    """Per-kind ``int64`` physical slot capacity bounds derived from ``StateDecl`` geometry."""
+    by_kind: dict[str, list[StateDecl]] = {}
+    for d in states:
+        by_kind.setdefault(d.kind, []).append(d)
+    limits: dict[str, int] = {}
+    for kind, decls in by_kind.items():
+        first = decls[0]
+        if any((d.kind, d.lifetime, d.tokens_per_item) != (first.kind, first.lifetime, first.tokens_per_item)
+               for d in decls):
+            raise ValueError(f"layers sharing state kind {kind!r} must use the same item geometry")
+        width = 1 if first.lifetime == "slot" else first.tokens_per_item
+        if width <= 0:
+            raise ValueError(f"state kind {kind!r} needs a positive item width")
+        limit = (1 << 63) // width - 1
+        if limit < 1:
+            raise ValueError(f"state kind {kind!r} item width {width} exceeds the int64 slot limit")
+        limits[kind] = limit
+    return limits
+
+
+def _effective_capacity_limits(batch: Any, explicit: Mapping[str, int] | None = None) -> dict[str, int]:
+    default_limit = (1 << 63) - 1
+    limits: dict[str, int] = {}
+    page_size = int(getattr(batch, "page_size", 0) or 0)
+    paged_kinds = getattr(batch, "paged_kinds", ()) or ()
+    if page_size > 0:
+        paged_limit = (1 << 63) // page_size - 1
+        if paged_limit < 1:
+            raise ValueError(f"batch page_size={page_size} exceeds the int64 slot limit")
+        for kind in paged_kinds:
+            limits[str(kind)] = min(paged_limit, default_limit)
+    if explicit is not None:
+        for kind, limit in explicit.items():
+            if limit < 0:
+                raise ValueError(f"{kind} capacity limit {limit} must be non-negative")
+            clamped = min(limit, default_limit)
+            limits[kind] = min(limits[kind], clamped) if kind in limits else clamped
+    return limits
+
+
+def validate_store_capacities(stores: Mapping[str, Any], limits: Mapping[str, int],
+                              batch: Any = None) -> dict[str, int]:
+    default_limit = (1 << 63) - 1
+    capacities: dict[str, int] = {}
+    for kind, store in stores.items():
+        cap = int(store.capacity())
+        limit = min(limits.get(kind, default_limit), default_limit)
+        if cap < 0 or cap > limit:
+            raise ValueError(f"{kind} store capacity {cap} exceeds the int64 slot limit [0, {limit}]")
+        capacities[kind] = cap
+    ensure_cap = getattr(batch, "ensure_capacity", None) if batch is not None else None
+    if callable(ensure_cap):
+        for kind, cap in capacities.items():
+            ensure_cap(kind, cap)
+    return capacities
 
 
 def on_device(values: torch.Tensor, device: torch.device) -> torch.Tensor:
@@ -169,7 +228,10 @@ class PyTorchExecutor:
                  spec: Speculative | None = None, idle: Callable[[], None] | None = None,
                  stepped: Callable[[], None] | None = None, cache: HostCache | StoreAttachment | None = None,
                  *, spec_plugin: SpecPlugin | None = None,
-                 spec_track_kinds: Sequence[str] | None = None) -> None:
+                 spec_track_kinds: Sequence[str] | None = None,
+                 capacity_limits: Mapping[str, int] | None = None) -> None:
+        self._capacity_limits = dict(capacity_limits) if capacity_limits is not None else {}
+        validate_store_capacities(stores, _effective_capacity_limits(batch, self._capacity_limits), batch)
         self.platform, self.batch, self.plans, self.sampler, self.stores = platform, batch, plans, sampler, stores
         self.cache = cache
         """The host tier of the prefix cache (``state.host_cache@1``), attached to ``stores``."""
@@ -200,6 +262,7 @@ class PyTorchExecutor:
         self._d2h_spec_ring: torch.Tensor | None = None
         self._event_ring: list[torch.cuda.Event] = []
         self._event_cursor = 0
+        self._pre_apply_gen: int | None = None
         if any("cuda" in getattr(d, "capabilities", ()) for d in platform.devices()) and torch.get_num_threads() > 8:
             torch.set_num_threads(8)
 
@@ -238,7 +301,8 @@ class PyTorchExecutor:
         return Mark(device, ev)
 
     def capacity(self) -> Capacity:
-        return Capacity({kind: store.capacity() for kind, store in self.stores.items()})
+        return Capacity(validate_store_capacities(
+            self.stores, _effective_capacity_limits(self.batch, self._capacity_limits), self.batch))
 
     def synchronize(self) -> None:
         self.platform.synchronize(0)
@@ -283,14 +347,16 @@ class PyTorchExecutor:
             if self.idle is not None:
                 self.idle()  # the step runs on the other ranks, which compute it with this one
             return Resync(reason)
+        self._validate_copies(state)
+        self._pre_apply_gen = self.batch.binding.generation
         # A speculative step picks its plans itself (PlanService.verify / SpecPlugin), after the rows' positions.
         spec_active = self.spec is not None or self.spec_plugin is not None
         chosen, eager = self._plans(plan) if not spec_active else (self.plans.get(PlanKey("prefill", 0)),) * 2
         last_token = self.batch.binding.buffers()["last_token"]
         device = last_token.device
         begin = self._mark(device)
-        self.batch.apply(delta, state)
         try:
+            self.batch.apply(delta, state)
             if self.spec is not None:
                 self.spec.supersede(delta, plan, is_async_decode=async_decode)
             return self._run(epoch, plan, state, chosen, eager, last_token, begin, start, async_decode=async_decode)
@@ -303,13 +369,15 @@ class PyTorchExecutor:
     def _empty(self, epoch: int, delta: RowDelta, plan: BatchPlan, state: StateOps, start: float) -> Step | Resync:
         """A step without rows on this rank."""
         reason = self.batch.check(delta, plan)
+        if not reason:
+            self._validate_copies(state)
         device = self.batch.binding.buffers()["last_token"].device
         begin = self._mark(device)
-        if not reason:
-            self.batch.apply(delta, state)
-            if self.spec is not None:
-                self.spec.supersede(delta, plan)
         try:
+            if not reason:
+                self.batch.apply(delta, state)
+                if self.spec is not None:
+                    self.spec.supersede(delta, plan)
             if self.idle is not None:
                 self.idle()
         except BaseException:
@@ -324,6 +392,9 @@ class PyTorchExecutor:
 
     def _run(self, epoch: int, plan: BatchPlan, state: StateOps, chosen: Plan, eager: Plan, last_token: torch.Tensor,
              begin: Mark, start: float, *, async_decode: bool = False) -> Step:
+        if (self._pre_apply_gen is not None and self.spec is None and self.spec_plugin is None
+                and chosen is not eager and self.batch.binding.generation != self._pre_apply_gen):
+            chosen, eager = self._plans(plan)
         device = last_token.device
         rows = [int(r) for r in plan.rows.values()]
         num_tokens = [int(n) for n in plan.num_tokens.values()]
@@ -538,6 +609,27 @@ class PyTorchExecutor:
                 t_upto.extend(u)
         return t_rows, t_dst, t_upto
 
+    def _validate_copies(self, state: StateOps) -> None:
+        if not state.copy:
+            return
+        int_dtypes = ("u8", "i32", "i64")
+        limits = _effective_capacity_limits(self.batch, self._capacity_limits)
+        default_limit = (1 << 63) - 1
+        for c in state.copy:
+            if c.when not in ("before", "after"):
+                raise ValueError(f"StateCopy({c.kind}) has invalid timing {c.when!r}")
+            if c.src.dtype not in int_dtypes or c.dst.dtype not in int_dtypes:
+                raise ValueError(f"StateCopy({c.kind}) requires integer columns")
+            src = [int(x) for x in c.src.values()]
+            dst = [int(x) for x in c.dst.values()]
+            if len(src) != len(dst):
+                raise ValueError(f"StateCopy({c.kind}) src and dst lengths disagree")
+            if c.kind not in self.stores:
+                raise ValueError(f"StateCopy names unknown store kind {c.kind!r}")
+            cap = min(int(self.stores[c.kind].capacity()), limits.get(c.kind, default_limit), default_limit)
+            if any(x < 0 or x >= cap for x in src) or any(x < 0 or x >= cap for x in dst):
+                raise ValueError(f"StateCopy({c.kind}) id outside store capacity [0, {cap})")
+
     def _copies(self, state: StateOps, when: str) -> None:
         for c in state.copy:
             if c.when == when:
@@ -558,6 +650,9 @@ class Unit:
         block_drafter: BlockDrafter | None = (
             cast(BlockDrafter, raw_drafter) if (draft_tokens and raw_drafter is not None) else None
         )
+        spec_track_kinds = tuple(dict.fromkeys(d.kind for d in model.assembly.states if d.lifetime == "slot"))
+        capacity_limits = state_capacity_limits(model.assembly.states)
+        validate_store_capacities(stores, _effective_capacity_limits(batch, capacity_limits))
         spec = None
         if draft_tokens and spec_plugin is None:
             if not getattr(model, "draft_tokens", 0):
@@ -568,7 +663,6 @@ class Unit:
                 drafter=block_drafter,
             )
             ctx.on_config("spec.async_overlap", lambda value, s=spec: setattr(s, "async_overlap", bool(value)))
-        spec_track_kinds = tuple(dict.fromkeys(d.kind for d in model.assembly.states if d.lifetime == "slot"))
         eager_idle = getattr(model, "idle", None)
         replay_idle = getattr(plans, "replay_idle", None)
 
@@ -579,7 +673,8 @@ class Unit:
         cache = ctx.get("state.host_cache@1")
         executor = PyTorchExecutor(ctx.platform, batch, plans, sampler, stores, spec,
                                    idle if eager_idle is not None else None, getattr(model, "stepped", None), cache,
-                                   spec_plugin=spec_plugin, spec_track_kinds=spec_track_kinds)
+                                   spec_plugin=spec_plugin, spec_track_kinds=spec_track_kinds,
+                                   capacity_limits=capacity_limits)
         if cache is not None:
             if isinstance(_unwrap(cache), StoreAttachment):
                 attach_ctx = StoreAttachContext(stores, model.assembly.states, executor.synchronize)

@@ -23,6 +23,7 @@ from core.contracts.plan import (
 )
 from core.contracts.records import BatchPlan
 from core.contracts.tensor import Tensor
+from platforms.base import StaleGraph
 from unit.runtime.proxy import ServiceProxy, provision_of
 
 
@@ -139,10 +140,13 @@ class GraphPlan:
         self.last_index = torch.arange(size, device=device)
         self.output: torch.Tensor | None = None
         self.graph: Any = None
+        self._batch_generation: int | None = None
 
     def run(self, batch: PersistentBatch, plan: BatchPlan, input_ids: Tensor, positions: Tensor,
             last_index: Tensor) -> Tensor:
         """The step's dependency check was ``PlanService.buckets``; this only replays."""
+        if self._batch_generation is not None and batch.binding.generation != self._batch_generation:
+            raise StaleGraph("persistent batch tables changed since decode graph capture")
         n = len(plan.rows)
         if plan.phase != "decode" or not 0 < n <= self.size or any(t != 1 for t in plan.num_tokens.values()):
             raise ValueError("a decode graph runs one token per row, at most its bucket of rows")
@@ -162,7 +166,7 @@ class GraphPlan:
     def close(self) -> None:
         if self.graph is not None:
             self.graph.close()
-        self.graph, self.output = None, None
+        self.graph, self.output, self._batch_generation = None, None, None
 
     def padded(self, batch: PersistentBatch, model: Any, stores: Sequence[Any]) -> torch.Tensor:
         """An eager forward of the bucket with the padding row in its first lane, from a cleared
@@ -188,6 +192,7 @@ class GraphPlan:
         with torch.inference_mode(), recorder.capture() as graph:
             self.output = model.forward(self.inputs, self.positions, self.last_index)
         self.graph = graph
+        self._batch_generation = batch.binding.generation
         with recorder.warmup():
             graph.replay()
         assert self.output is not None
@@ -220,9 +225,12 @@ class VerifyGraphPlan:
         self.extend: DraftExtendGraphPlan | None = None
         """The draft model's extend after this bucket's verify step, recorded after it."""
         self._dirty_tokens = size * steps
+        self._batch_generation: int | None = None
 
     def run(self, batch: PersistentBatch, view: BatchPlan, input_ids: Tensor, positions: Tensor
             ) -> tuple[Tensor, Tensor]:
+        if self._batch_generation is not None and batch.binding.generation != self._batch_generation:
+            raise StaleGraph("persistent batch tables changed since verify graph capture")
         n = len(view.rows)
         if view.draft_tokens != self.steps or not 0 < n <= self.size:
             raise ValueError(f"a verify graph runs {self.steps} tokens a row, at most its bucket of {self.size} rows")
@@ -244,6 +252,8 @@ class VerifyGraphPlan:
 
     def run_dev(self, batch: PersistentBatch, rids: Sequence[int], idx_dev: Tensor, start_dev: Tensor,
                 start_lb: Sequence[int], input_ids: Tensor, positions: Tensor) -> tuple[Tensor, Tensor] | None:
+        if self._batch_generation is not None and batch.binding.generation != self._batch_generation:
+            raise StaleGraph("persistent batch tables changed since verify graph capture")
         n = len(rids)
         if not 0 < n <= self.size:
             raise ValueError(f"a verify graph runs {self.steps} tokens a row, at most its bucket of {self.size} rows")
@@ -286,6 +296,7 @@ class VerifyGraphPlan:
         self.graph, self.output, self.final_hidden, self.extend = None, None, None, None
         self.greedy_in_graph = False
         self._dirty_tokens = self.size * self.steps
+        self._batch_generation = None
 
     @staticmethod
     def _greedy_model(model: Any) -> GreedyVerifyModel | None:
@@ -330,6 +341,7 @@ class VerifyGraphPlan:
                 self.output = model.forward_hidden(self.inputs, self.positions, self.every)
                 self.final_hidden = None
         self.graph = graph
+        self._batch_generation = batch.binding.generation
         with recorder.warmup():
             graph.replay()
         assert self.output is not None
@@ -373,9 +385,12 @@ class DraftGraphPlan:
         self.output: tuple[torch.Tensor, torch.Tensor] | None = None
         self.graph: Any = None
         self._dirty_from = size
+        self._batch_generation: int | None = None
 
     def run(self, batch: PersistentBatch, view: BatchPlan, input_ids: Tensor, positions: Tensor,
             hidden: Tensor) -> tuple[Tensor, Tensor]:
+        if self._batch_generation is not None and batch.binding.generation != self._batch_generation:
+            raise StaleGraph("persistent batch tables changed since draft graph capture")
         n = len(view.rows)
         if view.phase != "decode" or view.draft_tokens or not 0 < n <= self.size \
                 or any(t != 1 for t in view.num_tokens.values()):
@@ -400,6 +415,8 @@ class DraftGraphPlan:
 
     def run_dev(self, batch: PersistentBatch, n: int, idx_dev: Tensor, input_ids: Tensor,
                 positions: Tensor, hidden: Tensor) -> tuple[Tensor, Tensor] | None:
+        if self._batch_generation is not None and batch.binding.generation != self._batch_generation:
+            raise StaleGraph("persistent batch tables changed since draft graph capture")
         if not 0 < n <= self.size:
             raise ValueError(f"a draft graph runs one token per row, at most its bucket of {self.size} rows")
         for backend in self.backends:
@@ -437,7 +454,7 @@ class DraftGraphPlan:
     def close(self) -> None:
         if self.graph is not None:
             self.graph.close()
-        self.graph, self.output = None, None
+        self.graph, self.output, self._batch_generation = None, None, None
         self._dirty_from = self.size
 
     def padded(self, batch: PersistentBatch, model: Any, stores: Sequence[Any]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -458,6 +475,7 @@ class DraftGraphPlan:
         with torch.no_grad(), recorder.capture() as graph:
             self.output = model.draft_forward(self.inputs, self.positions, self.hidden, self.last_index)
         self.graph = graph
+        self._batch_generation = batch.binding.generation
         with recorder.warmup():
             graph.replay()
         assert self.output is not None
@@ -486,6 +504,7 @@ class DraftChainGraphPlan:
         self._step0_logits: torch.Tensor | None = None
         self.graph: Any = None
         self._dirty_from = size
+        self._batch_generation: int | None = None
 
     def _forward_chain(self, batch: PersistentBatch, model: Any) -> torch.Tensor:
         tables = batch.binding.buffers()
@@ -502,6 +521,11 @@ class DraftChainGraphPlan:
             layout = cast(DraftChainBackend, backend).draft_graph_layout(self.size)
             if layout is None:
                 raise RuntimeError(f"draft backend has no graph layout for bucket {self.size}")
+            if req_to_token.dtype == torch.int64 and layout.out_loc.dtype != torch.int64:
+                raise ValueError(
+                    f"draft backend out_loc buffer has dtype {layout.out_loc.dtype}, "
+                    "but int64 req_to_token requires torch.int64"
+                )
             layouts.append(layout)
         row_idx = layouts[0].row_indices
         token = spec_drafts.index_select(0, row_idx)[:, 0].contiguous()
@@ -528,6 +552,8 @@ class DraftChainGraphPlan:
         return step0_logits
 
     def run_dev(self, batch: PersistentBatch, n: int, idx_dev: Tensor, start_dev: Tensor) -> Tensor | None:
+        if self._batch_generation is not None and batch.binding.generation != self._batch_generation:
+            raise StaleGraph("persistent batch tables changed since draft chain graph capture")
         if not 0 < n <= self.size:
             raise ValueError(f"a draft chain graph runs at most its bucket of {self.size} rows")
         for backend in self.backends:
@@ -555,7 +581,7 @@ class DraftChainGraphPlan:
     def close(self) -> None:
         if self.graph is not None:
             self.graph.close()
-        self.graph, self._step0_logits = None, None
+        self.graph, self._step0_logits, self._batch_generation = None, None, None
         self._dirty_from = self.size
 
     def padded(self, batch: PersistentBatch, model: Any, stores: Sequence[Any]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -579,6 +605,7 @@ class DraftChainGraphPlan:
         with torch.no_grad(), recorder.capture() as graph:
             self._step0_logits = self._forward_chain(batch, model)
         self.graph = graph
+        self._batch_generation = batch.binding.generation
         with recorder.warmup():
             for store in stores:
                 store.clear(store.scratch())

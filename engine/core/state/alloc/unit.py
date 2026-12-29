@@ -59,6 +59,8 @@ class JointLedger:
         if set(items) != set(self.pools):
             raise ValueError(f"capacities for {sorted(items)}, but the declared kinds are {sorted(self.pools)}")
         for kind, count in items.items():
+            self.pools[kind].validate_capacity(count)
+        for kind, count in items.items():
             self.pools[kind].set_capacity(count)
         self.ready = True
 

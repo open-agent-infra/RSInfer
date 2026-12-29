@@ -39,31 +39,97 @@ class Reservation:
 
 
 class Free:
-    """The free items, the stack mini-sglang's free-slot list is, without listing the items never
-    handed out: ``0 .. fresh - 1`` at the bottom is a count, the items given back are on top. A
-    worker reports its whole pool at once, and listing a hundred million pages takes seconds in
-    one call that holds the GIL, longer than the streams' peers wait for a heartbeat
-    (doc/framework-bugs/2026-11-10-a-long-gil-hold-looks-like-a-dead-peer.md)."""
+    """The free items, the stack mini-sglang's free-slot list is, without listing contiguous ranges
+    not yet handed out: ``(lo, hi)`` range segments and discrete returned lists share one LIFO stack.
+    A worker reports its whole pool at once, and listing hundreds of millions or billions of items
+    takes seconds (or exhausts memory) in one call that holds the GIL, longer than the streams' peers
+    wait for a heartbeat (doc/framework-bugs/2026-11-10-a-long-gil-hold-looks-like-a-dead-peer.md)."""
 
     def __init__(self, fresh: int = 0) -> None:
-        self.fresh = fresh
-        self.returned: list[int] = []
+        self._stack: list[list[int] | tuple[int, int]] = [(0, fresh)] if fresh > 0 else []
+
+    @property
+    def fresh(self) -> int:
+        if self._stack and isinstance(self._stack[0], tuple) and self._stack[0][0] == 0:
+            return self._stack[0][1]
+        return 0
+
+    @property
+    def returned(self) -> list[int]:
+        start = 1 if (self._stack and isinstance(self._stack[0], tuple) and self._stack[0][0] == 0) else 0
+        out: list[int] = []
+        for seg in self._stack[start:]:
+            if isinstance(seg, tuple):
+                out.extend(range(seg[0], seg[1]))
+            else:
+                out.extend(seg)
+        return out
+
+    def __bool__(self) -> bool:
+        return bool(self._stack)
 
     def __len__(self) -> int:
-        return self.fresh + len(self.returned)
+        return sum((seg[1] - seg[0] if isinstance(seg, tuple) else len(seg)) for seg in self._stack)
 
     def __iter__(self) -> Iterator[int]:
-        yield from range(self.fresh)
-        yield from self.returned
+        for seg in self._stack:
+            if isinstance(seg, tuple):
+                yield from range(seg[0], seg[1])
+            else:
+                yield from seg
 
     def pop(self) -> int:
-        if self.returned:
-            return self.returned.pop()
-        self.fresh -= 1
-        return self.fresh
+        top = self._stack[-1]
+        if isinstance(top, tuple):
+            lo, hi = top
+            val = hi - 1
+            if lo == val:
+                self._stack.pop()
+            else:
+                self._stack[-1] = (lo, val)
+            return val
+        val = top.pop()
+        if not top:
+            self._stack.pop()
+        return val
 
     def extend(self, items: Iterable[int]) -> None:
-        self.returned.extend(items)
+        if isinstance(items, range) and items.step == 1:
+            if items.start < items.stop:
+                if self._stack and isinstance(self._stack[-1], tuple) and self._stack[-1][1] == items.start:
+                    self._stack[-1] = (self._stack[-1][0], items.stop)
+                else:
+                    self._stack.append((items.start, items.stop))
+            return
+        vals = list(items)
+        if not vals:
+            return
+        if self._stack and isinstance(self._stack[-1], list):
+            self._stack[-1].extend(vals)
+        else:
+            self._stack.append(vals)
+
+    def matches_universe(self, held: Iterable[int], capacity: int) -> bool:
+        """Whether ``self`` and ``held`` partition ``0 .. capacity - 1`` with no gaps or duplicates."""
+        intervals: list[tuple[int, int]] = []
+        for seg in self._stack:
+            if isinstance(seg, tuple):
+                if seg[0] >= seg[1]:
+                    return False
+                intervals.append(seg)
+            else:
+                for x in seg:
+                    intervals.append((x, x + 1))
+        for x in held:
+            intervals.append((x, x + 1))
+        if capacity == 0:
+            return not intervals
+        if not intervals:
+            return False
+        intervals.sort()
+        if intervals[0][0] != 0 or intervals[-1][1] != capacity:
+            return False
+        return all(a[1] == b[0] for a, b in zip(intervals, intervals[1:]))
 
 
 class Pool:
@@ -89,20 +155,29 @@ class Pool:
         self.slot = first.lifetime == "slot"
         if not self.slot and self.page <= 0:
             raise ValueError("page size must be positive")
+        width = 1 if self.slot else self.page
+        self.max_capacity = (1 << 63) // width - 1
+        if self.max_capacity < 1:
+            raise ValueError(f"{self.kind} item width {width} exceeds the int64 slot limit")
 
     def count(self, tokens: int) -> int:
         return 1 if self.slot else (tokens + self.page - 1) // self.page
+
+    def validate_capacity(self, items: int) -> None:
+        if items < 0 or items > self.max_capacity:
+            raise ValueError(f"{self.kind} capacity {items} exceeds the int64 slot limit [0, {self.max_capacity}]")
+        if (self.holdings or self._by_step or self.releases) and items < self.capacity:
+            raise ValueError("a state pool shrinks only while it holds nothing")
 
     def set_capacity(self, items: int) -> None:
         """The workers' usable items (``Capacity``). It may shrink only while nothing is held: a
         change applies to an empty engine (doc/specs/empty-apply.md), and rebuilding a store there
         can change its size (a new dtype, another holder budget)."""
+        self.validate_capacity(items)
         if not (self.holdings or self._by_step or self.releases):
             # Every item is free, so none needs listing. A free item carries nothing while prefix
             # caching is off (``reusable``); a cache kept in free items would not survive this.
             self.free = Free(items)
-        elif items < self.capacity:
-            raise ValueError("a state pool shrinks only while it holds nothing")
         else:
             self.free.extend(range(self.capacity, items))
         self.capacity = items
@@ -199,6 +274,5 @@ class Pool:
             self._free_ready()
 
     def check(self) -> list[str]:
-        ids = [*self.free.returned, *(item for holding in self.holdings.values() for item in holding.items)]
-        handed_out = range(self.free.fresh, self.capacity)  # every item that ever left the bottom of the stack
-        return [] if sorted(ids) == list(handed_out) else [f"{self.kind}: free/held items disagree"]
+        held = (item for holding in self.holdings.values() for item in holding.items)
+        return [] if self.free.matches_universe(held, self.capacity) else [f"{self.kind}: free/held items disagree"]

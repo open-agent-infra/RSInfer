@@ -130,6 +130,26 @@ def _unique_backends(*groups: Sequence[Backend]) -> list[Backend]:
     return out
 
 
+def _state_capacity_limits(states: Sequence[StateDecl]) -> dict[str, int]:
+    by_kind: dict[str, list[StateDecl]] = {}
+    for d in states:
+        by_kind.setdefault(d.kind, []).append(d)
+    limits: dict[str, int] = {}
+    for kind, decls in by_kind.items():
+        first = decls[0]
+        if any((d.kind, d.lifetime, d.tokens_per_item) != (first.kind, first.lifetime, first.tokens_per_item)
+               for d in decls):
+            raise ValueError(f"layers sharing state kind {kind!r} must use the same item geometry")
+        width = 1 if first.lifetime == "slot" else first.tokens_per_item
+        if width <= 0:
+            raise ValueError(f"state kind {kind!r} needs a positive item width")
+        limit = (1 << 63) // width - 1
+        if limit < 1:
+            raise ValueError(f"state kind {kind!r} item width {width} exceeds the int64 slot limit")
+        limits[kind] = limit
+    return limits
+
+
 class Plans:
     """``plan@1``."""
 
@@ -434,10 +454,6 @@ class Unit:
         paged_kinds = list(dict.fromkeys(d.kind for d in model.assembly.states if d.lifetime == "request"))
         if len(paged_kinds) > 1:
             raise ValueError(f"worker.batch supports at most one paged (request-lifetime) state kind, got {paged_kinds}")
-        register_paged = getattr(self.batch, "register_paged", None)
-        if register_paged is not None:
-            for kind in paged_kinds:
-                register_paged(kind)
         raw_plugin = getattr(model, "spec_plugin", None)
         raw_drafter = getattr(model, "block_drafter", None)
         if raw_plugin is not None and raw_drafter is not None:
@@ -459,6 +475,8 @@ class Unit:
                 )
             validated_drafter = cast(BlockDrafter, raw_drafter)
         steps = int(getattr(model, "draft_tokens", 0))
+        if steps < 0:
+            raise ValueError(f"model.draft_tokens={steps} must be >= 0")
         spec_plugin = validated_plugin if steps else None
         block_drafter = validated_drafter if steps else None
         if spec_plugin is not None:
@@ -467,18 +485,55 @@ class Unit:
                 raise ValueError(
                     "SpecPlugin with owns_draft_tokens=True must also set skip_standard_draft_graphs=True"
                 )
-        if steps and (spec_plugin is None or not spec_plugin.capabilities.owns_draft_tokens):
-            # Record graph dependencies after all batch buffers exist; the executor's
-            # initialization must not invalidate the verify graphs just captured here.
-            self.batch.prepare_spec(steps, model.hidden_size, model.dtype)
+        needs_spec_buffers = bool(steps and (spec_plugin is None or not spec_plugin.capabilities.owns_draft_tokens))
+        spec_hidden = 0
+        spec_dtype = ""
+        if needs_spec_buffers:
+            spec_hidden = int(model.hidden_size)
+            spec_dtype = str(model.dtype)
+            if spec_hidden < 1:
+                raise ValueError(f"model.hidden_size={spec_hidden} must be >= 1")
         self.stores = {kind: store for kind, store in model.stores.items()
                        if any(d.kind == kind for d in model.assembly.states)}
+        limits = _state_capacity_limits(model.assembly.states)
+        batch_page_size = int(getattr(self.batch, "page_size", 0) or 0)
+        if batch_page_size > 0:
+            batch_paged_limit = (1 << 63) // batch_page_size - 1
+            if batch_paged_limit < 1:
+                raise ValueError(f"batch page_size={batch_page_size} exceeds the int64 slot limit")
+            for kind in paged_kinds:
+                limits[kind] = min(limits[kind], batch_paged_limit)
+        validated_caps: dict[str, int] = {}
+        for kind, store in self.stores.items():
+            cap_fn = getattr(store, "capacity", None)
+            if callable(cap_fn):
+                cap = int(cast(Any, cap_fn()))
+                limit = limits[kind]
+                if cap < 0 or cap > limit:
+                    raise ValueError(f"{kind} store capacity {cap} exceeds the int64 slot limit [0, {limit}]")
+                validated_caps[kind] = cap
         commit_backends = [b for b in backends if isinstance(_unwrap(b), CommitBackend)]
         explicit_draft = getattr(model, "draft_backends", None)
         if explicit_draft is not None:
             draft_backends = [model.backends[item] if isinstance(item, str) else item for item in explicit_draft]
         else:
             draft_backends = [b for b in backends if not isinstance(_unwrap(b), CommitBackend)]
+        if needs_spec_buffers:
+            # Record graph dependencies after all batch buffers exist; the executor's
+            # initialization must not invalidate the verify graphs just captured here.
+            self.batch.prepare_spec(steps, spec_hidden, spec_dtype)
+        set_paged = getattr(self.batch, "set_paged_kinds", None)
+        if callable(set_paged):
+            set_paged(paged_kinds)
+        else:
+            register_paged = getattr(self.batch, "register_paged", None)
+            if callable(register_paged):
+                for kind in paged_kinds:
+                    register_paged(kind)
+        ensure_cap = getattr(self.batch, "ensure_capacity", None)
+        if callable(ensure_cap):
+            for kind, cap in validated_caps.items():
+                ensure_cap(kind, cap)
         self.plans = Plans(model, backends, required=mode == "required",
                            draft_backends=draft_backends, commit_backends=commit_backends,
                            spec_plugin=spec_plugin, block_drafter=block_drafter)

@@ -103,6 +103,20 @@ from core.ipc.stream import StreamAddress
 type Answer = Sampled | Resync | StepFailure
 FORCED = ENDED_BY_CHANGE
 """The error of a request a change ended at once (doc/specs/empty-apply.md)."""
+_I32_MAX = (1 << 31) - 1
+
+
+def _id_column(values: Sequence[int]) -> Column:
+    dtype: Literal["i32", "i64"] = "i64" if (values and max(values) > _I32_MAX) else "i32"
+    return Column.of(dtype, values)
+
+
+def _id_ragged(lists: Iterable[Sequence[int]]) -> tuple[Column, Column]:
+    groups = list(lists)
+    dtype: Literal["i32", "i64"] = (
+        "i64" if any(xs and max(xs) > _I32_MAX for xs in groups) else "i32"
+    )
+    return ragged(dtype, groups)
 type Kind = Literal["waiting", "prefilling", "decoding"]
 
 
@@ -1546,10 +1560,11 @@ class Scheduler:
                                     (step.prefills and any(t >= 0 for t in step.next_tokens)) else []),
                           Column.of("i32", step.prompt_lengths if phase != "decode" else []))
         state = StateOps([StateAssign(kind, Column.of("i32", [row - base for row in per_row]),
-                                      *ragged("i32", per_row.values())) for kind, per_row in step.assign.items()],
-                         [StateCopy(kind, when, Column.of("i32", [src for src, _ in cs]),
-                                    Column.of("i32", [dst for _, dst in cs])) for (kind, when), cs in step.copies.items()],
-                         [StateTrack(kind, Column.of("i32", [t[0] - base for t in ts]), Column.of("i32", [t[1] for t in ts]),
+                                      *_id_ragged(per_row.values())) for kind, per_row in step.assign.items()],
+                         [StateCopy(kind, when, _id_column([src for src, _ in cs]),
+                                    _id_column([dst for _, dst in cs])) for (kind, when), cs in step.copies.items()],
+                         [StateTrack(kind, Column.of("i32", [t[0] - base for t in ts]),
+                                     _id_column([t[1] for t in ts]),
                                      Column.of("i32", [t[2] for t in ts])) for kind, ts in step.track.items()])
         removed = [] if self.full else [row - base for row in self.removed
                                         if base <= row < base + self.settings.max_batch]

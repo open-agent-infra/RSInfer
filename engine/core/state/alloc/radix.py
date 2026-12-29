@@ -418,6 +418,9 @@ class RadixLedger:
             raise ValueError("alloc.mamba_track_interval must be positive, alloc.mamba_max_states_per_path -1 "
                              "(no limit) or positive")
         self.page = pages.pop()
+        kv_max = (1 << 63) // self.page - 1
+        if kv_max < 1:
+            raise ValueError(f"{self.kv_kind} page size {self.page} exceeds the int64 slot limit")
         self.checkpoint_mode: Literal["none", "track", "snapshot"] = "none"
         self.slots_per_request = STATES_PER_REQUEST + TRACKING_SLOTS
         if self.slot_kind is not None:
@@ -475,6 +478,9 @@ class RadixLedger:
         """``(tree.version, tree.insert_version, Match)`` of the requests still waiting."""
         self.tree = self._new_tree()
         kinds_list = [self.kv_kind] + ([self.slot_kind] if self.slot_kind is not None else [])
+        self.max_capacity: dict[str, int] = {self.kv_kind: kv_max}
+        if self.slot_kind is not None:
+            self.max_capacity[self.slot_kind] = (1 << 63) - 1
         self.capacity: dict[str, int] = {k: 0 for k in kinds_list}
         self.free: dict[str, Free] = {k: Free() for k in kinds_list}
         self.holdings: dict[int, Holding] = {}
@@ -515,16 +521,23 @@ class RadixLedger:
         expected = {self.kv_kind} | ({self.slot_kind} if self.slot_kind is not None else set())
         if set(items) != expected:
             raise ValueError(f"capacities for {sorted(items)}, but the declared kinds are {sorted(expected)}")
+        for kind, n in items.items():
+            limit = self.max_capacity[kind]
+            if n < 0 or n > limit:
+                raise ValueError(f"{kind} capacity {n} exceeds the int64 slot limit [0, {limit}]")
         if self.ready and dict(items) == self.capacity:
             return  # an idle worker says it again
-        if not (self.holdings or self.reservations or self.releases or self.leases):
+        busy = bool(self.holdings or self.reservations or self.releases or self.leases)
+        if busy:
+            for kind, n in items.items():
+                if n < self.capacity[kind]:
+                    raise ValueError("a state pool shrinks only while it holds nothing")
+        if not busy:
             # Every item is free again, so none needs listing; the tree's go with them.
             self.tree = self._new_tree()
             self.free = {kind: Free(n) for kind, n in items.items()}
         else:
             for kind, n in items.items():
-                if n < self.capacity[kind]:
-                    raise ValueError("a state pool shrinks only while it holds nothing")
                 self.free[kind].extend(range(self.capacity[kind], n))
         self.capacity = dict(items)
         self.ready = True
@@ -986,7 +999,6 @@ class RadixLedger:
             kinds.append(self.slot_kind)
         errors = []
         for kind in kinds:
-            ids = sorted([*self.free[kind].returned, *held[kind]])
-            if ids != list(range(self.free[kind].fresh, self.capacity[kind])):
+            if not self.free[kind].matches_universe(held[kind], self.capacity[kind]):
                 errors.append(f"{kind}: free, held and cached items disagree")
         return errors
