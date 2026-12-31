@@ -190,6 +190,14 @@ def control_address(run: Path) -> str:
     path = run / "control" / "control.json"
     if not path.is_file():
         raise SystemExit(f"{run}: no engine has come up here (no control/control.json); start one with serve")
+    control, procs = engine_processes(run)
+    if control is None:
+        if procs:
+            raise SystemExit(
+                f"{run}: the control plane is not running (orphaned processes {procs}); "
+                f"stop them first with `{prog()} stop --run {run}` and restart with serve"
+            )
+        raise SystemExit(f"{run}: no engine is running here (stale control/control.json); start one with serve")
     return str(json.loads(path.read_text())["control"])
 
 
@@ -985,11 +993,12 @@ def cmd_control(args: argparse.Namespace) -> int:
     rest = list(args.rest)
     if rest and rest[0] == "--":
         rest = rest[1:]
+    ctrl = control_argv(args)
     run = args.run.resolve()
     # An engine named by its address alone has no run directory to tell its topology by.
     added, carried, commits = (None, None, False) if args.control else changed_topology(run, rest)
     try:
-        code = client([*control_argv(args), *rest, *(["--topology", str(added)] if added else [])])
+        code = client([*ctrl, *rest, *(["--topology", str(added)] if added else [])])
         if carried is not None and commits and code == 0 and run.is_dir():
             target = run / "topology.json"
             if carried != target:  # committed: keep the run directory's topology.json in sync
