@@ -49,7 +49,8 @@ import os
 def make():
     with open(os.environ["TOYC_ARCH_LOG"], "a") as f:
         f.write(",".join(os.environ.get(k, "") for k in
-                         ("RSINFER_BUILD_SM", "RSINFER_BUILD_SMS", "TORCH_CUDA_ARCH_LIST")) + "\\n")
+                         ("RSINFER_BUILD_SM", "RSINFER_BUILD_SMS", "TORCH_CUDA_ARCH_LIST",
+                          "PYTORCH_ROCM_ARCH", "HIP_VISIBLE_DEVICES")) + "\\n")
 """
 
 
@@ -66,7 +67,8 @@ class _Reporting(FakePlatform):
 
 @pytest.fixture(autouse=True)
 def _no_outer_arch(monkeypatch: pytest.MonkeyPatch) -> None:
-    for key in ("RSINFER_BUILD_SM", "RSINFER_BUILD_SMS", "TORCH_CUDA_ARCH_LIST"):
+    for key in ("RSINFER_BUILD_SM", "RSINFER_BUILD_SMS", "TORCH_CUDA_ARCH_LIST",
+                "PYTORCH_ROCM_ARCH", "HIP_VISIBLE_DEVICES"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -95,7 +97,8 @@ def _prepare(host: ProcessHost) -> Result[msgspec.Struct]:
     return result.result
 
 
-@pytest.mark.parametrize("capabilities", [["cuda"], ["cuda", "sm_"], ["cuda", "sm_9"], ["cuda", "sm_90a"]])
+@pytest.mark.parametrize("capabilities", [["cuda"], ["cuda", "sm_"], ["cuda", "sm_9"], ["cuda", "sm_90a"],
+                                            ["cuda", "gfx"], ["cuda", "gfx90a;gfx942"]])
 def test_a_cuda_device_without_an_sm_report_fails_the_change_with_that_diagnostic(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capabilities: list[str]) -> None:
     log = tmp_path / "arch.log"
@@ -119,9 +122,31 @@ def test_a_reported_sm_reaches_the_builders_environment(tmp_path: Path, monkeypa
     monkeypatch.setenv("TOYC_ARCH_LOG", str(log))
     host = _host(tmp_path, ["cuda", "sm_90"], monkeypatch)
     try:
+        assert host._device_arch() == "cuda:90:8"
         r = _prepare(host)
         assert isinstance(r, Ok), r
-        assert log.read_text().splitlines() == ["90,8,9.0"]
+        assert log.read_text().splitlines() == ["90,8,9.0,,"]
+    finally:
+        host.shutdown()
+
+
+@pytest.mark.covers(edges=("ctrl",), ladder=(5,), kinds=("framework",))
+@pytest.mark.parametrize("target", ["gfx1151", "gfx90a"])
+def test_a_gfx_build_uses_the_checked_in_target_and_no_sm(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str) -> None:
+    log = tmp_path / "arch.log"
+    monkeypatch.setenv("TOYC_ARCH_LOG", str(log))
+    monkeypatch.setenv("RSINFER_BUILD_SM", "90")
+    monkeypatch.setenv("RSINFER_BUILD_SMS", "100")
+    monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", "9.0")
+    monkeypatch.setenv("PYTORCH_ROCM_ARCH", "gfx942")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
+    host = _host(tmp_path, ["cuda", target, "cuda_graph"], monkeypatch)
+    try:
+        assert host._device_arch() == f"rocm:{target}:8"
+        result = _prepare(host)
+        assert isinstance(result, Ok), result
+        assert log.read_text().splitlines() == [f",,,{target},"]
     finally:
         host.shutdown()
 
@@ -134,6 +159,6 @@ def test_a_device_without_cuda_builds_without_arch_variables(tmp_path: Path,
     try:
         r = _prepare(host)
         assert isinstance(r, Ok), r
-        assert log.read_text().splitlines() == [",,"]
+        assert log.read_text().splitlines() == [",,,,"]
     finally:
         host.shutdown()

@@ -30,6 +30,7 @@ from platforms.base import (
     VirtualRange,
     check_extent,
     check_view,
+    is_gfx_arch,
 )
 
 NAME = "torch_eager"
@@ -97,8 +98,15 @@ class TorchEagerPlatform:
             out: list[DeviceInfo] = []
             for i in range(torch.cuda.device_count()):
                 props = torch.cuda.get_device_properties(i)
-                out.append(DeviceInfo(i, props.name, props.total_memory,
-                                      ["cuda", f"sm_{props.major}{props.minor}"], props.multi_processor_count))
+                capabilities = ["cuda"]
+                if torch.version.hip:
+                    # HIP uses torch.cuda, but its major/minor pair is not an NVIDIA SM.
+                    gfx = str(getattr(props, "gcnArchName", "")).partition(":")[0].strip().lower()
+                    if is_gfx_arch(gfx):
+                        capabilities.append(gfx)
+                else:
+                    capabilities.append(f"sm_{props.major}{props.minor}")
+                out.append(DeviceInfo(i, props.name, props.total_memory, capabilities, props.multi_processor_count))
             return out
         try:
             total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")

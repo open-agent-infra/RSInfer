@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -116,6 +117,25 @@ def test_the_fake_platform_has_no_tensors() -> None:
     p = FakePlatform()
     with pytest.raises(TypeError, match="no tensors"):
         p.tensor(p.alloc(64, 0))
+
+
+@pytest.mark.covers(edges=("decl",), kinds=("framework",))
+def test_torch_reports_each_gfx_target_without_inventing_an_sm(monkeypatch: pytest.MonkeyPatch) -> None:
+    names = ["gfx1151", " GFX90A:sramecc+:xnack-", "sm115", "gfx11!", ""]
+    props = [SimpleNamespace(name="gpu", total_memory=1024, multi_processor_count=20,
+                             major=11, minor=5, gcnArchName=name) for name in names]
+    del props[-1].gcnArchName
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: len(props))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", props.__getitem__)
+    monkeypatch.setattr(torch.version, "hip", "7.0")
+    devices = TorchEagerPlatform(cuda=True).devices()
+    assert [d.capabilities for d in devices] == [
+        ["cuda", "gfx1151"], ["cuda", "gfx90a"], ["cuda"], ["cuda"], ["cuda"],
+    ]
+    assert TorchEagerPlatform().devices()[0].capabilities == ["cpu"]
+    monkeypatch.setattr(torch.version, "hip", None)
+    assert TorchEagerPlatform(cuda=True).devices()[0].capabilities == ["cuda", "sm_115"]
 
 
 def test_a_torch_eager_buffer_is_a_zeroed_tensor_at_its_address() -> None:
