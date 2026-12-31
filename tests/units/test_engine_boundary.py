@@ -1339,6 +1339,309 @@ def test_holder_size_supports_extra_item_bytes_and_fixed_items() -> None:
         overcommit_holder.size(decls, 0, fixed_items={"kv.paged": 100})
 
 
+@pytest.mark.covers(edges=("call", "state"), kinds=("logic", "state"))
+def test_holder_plan_and_executor_support_int64_capacities_and_promote_batch_tables() -> None:
+    """``Holder``, ``PlanUnit``, and ``PyTorchExecutor`` support ``int64``-range capacities, keep
+    ``PersistentBatch`` tables in ``int32`` when ``int32`` suffices, promote them to ``int64`` up
+    front when capacities exceed ``int32`` physical slots, and enforce the ``int64`` ceiling."""
+    decls = [
+        StateDecl("kv.paged", 0, {"k": ((16, 1, 1), "u8")}, "request", tokens_per_item=16),  # 16 B/page
+        StateDecl("swa.slots", 1, {"r": ((16,), "u8")}, "slot"),  # 16 B/slot
+    ]
+    max_i32_pages = (1 << 31) // 16 - 1
+    max_i64_pages = (1 << 63) // 16 - 1
+    max_i64_slots = (1 << 63) - 1
+
+    # Holder allocates > max_i32_pages cleanly when device/CPU budget fits.
+    large_holder = Holder(0, cpu=True, mem_fraction=0.85, state_ratio=0.1, max_slots=16, cpu_bytes=1 << 33)
+    sized_large = large_holder.size(decls, 0)
+    assert sized_large["kv.paged"] > max_i32_pages
+
+    with pytest.raises(ValueError, match="int64 slot limit"):
+        large_holder.size(decls, 0, fixed_items={"kv.paged": max_i64_pages + 1})
+    with pytest.raises(ValueError, match="must be >= 0"):
+        large_holder.size(decls, 0, fixed_items={"kv.paged": -1})
+    with pytest.raises(ValueError, match="int64 slot limit"):
+        Holder(0, cpu=True, mem_fraction=0.85, state_ratio=0.5, max_slots=max_i64_slots + 1,
+               cpu_bytes=1 << 33).size(decls, 0)
+    asleep_holder = Holder(0, cpu=True, mem_fraction=0.85, state_ratio=0.5, max_slots=16,
+                           cpu_bytes=1 << 33, asleep=True)
+    with pytest.raises(ValueError, match="must be >= 0"):
+        asleep_holder.size(decls, 0, fixed_items={"kv.paged": -1})
+    with pytest.raises(ValueError, match="int64 slot limit"):
+        asleep_holder.size(decls, 0, fixed_items={"kv.paged": max_i64_pages + 1})
+    assert asleep_holder.size(decls, 0, fixed_items={"kv.paged": 8}) == {"kv.paged": 1, "swa.slots": 1}
+
+    plan_cfg = {
+        "plan.cuda_graph": "off", "plan.graph_memory_bytes": 1 << 20, "plan.graph_buckets": [],
+        "plan.draft_chain_graph": False, "batch.max_rows": 4, "holder.sleep": False,
+    }
+    exe_cfg = {
+        "spec.algorithm": "", "spec.num_steps": 3, "spec.eagle_topk": 1,
+        "spec.num_draft_tokens": 4, "spec.async_overlap": False,
+    }
+    attn_proxy = _proxy("layers.custom_attn@1", _PlainBackend("custom_attn"))
+
+    def make_model(kv_cap: int, slot_cap: int) -> Any:
+        kv_store = type("Store", (), {"capacity": lambda _s: kv_cap})()
+        slot_store = type("Store", (), {"capacity": lambda _s: slot_cap})()
+        return type(
+            "M", (),
+            {
+                "assembly": Assembly(["layers.custom_attn@1"], decls, []),
+                "backends": {"layers.custom_attn@1": attn_proxy},
+                "stores": {"kv.paged": kv_store, "swa.slots": slot_store},
+            },
+        )()
+
+    # 1. Exact int32 ceiling keeps req_to_token and slots.swa.slots in torch.int32.
+    b32 = RealPersistentBatch(TorchEagerPlatform(), max_rows=2, max_context_len=32, page_size=16)
+    m32 = make_model(max_i32_pages, (1 << 31) - 1)
+    p32 = PlanUnit(_FakeCtx({
+        "model@1": _proxy("model@1", m32),
+        "kernels.catalog@1": _proxy("kernels.catalog@1", _FakeCatalog()),
+        "worker.batch@1": _proxy("worker.batch@1", b32),
+        "state.weights@1": _proxy("state.weights@1", object()),
+    }), plan_cfg)
+    b32.prepare(["swa.slots"])
+    assert b32.binding.buffers()["req_to_token"].dtype == torch.int32
+    assert b32.binding.buffers()["slots.swa.slots"].dtype == torch.int32
+    b32.free()
+
+    # 2. One item above int32 ceiling promotes req_to_token and slots.swa.slots to torch.int64 in PlanUnit.
+    b64 = RealPersistentBatch(TorchEagerPlatform(), max_rows=2, max_context_len=32, page_size=16)
+    m64 = make_model(max_i32_pages + 1, 1 << 31)
+    PlanUnit(_FakeCtx({
+        "model@1": _proxy("model@1", m64),
+        "kernels.catalog@1": _proxy("kernels.catalog@1", _FakeCatalog()),
+        "worker.batch@1": _proxy("worker.batch@1", b64),
+        "state.weights@1": _proxy("state.weights@1", object()),
+    }), plan_cfg)
+    b64.prepare(["swa.slots"])
+    assert b64.binding.buffers()["req_to_token"].dtype == torch.int64
+    assert b64.binding.buffers()["slots.swa.slots"].dtype == torch.int64
+    b64.free()
+
+    # 3. Direct PyTorchExecutor promotes batch tables for int64 capacities and enforces int64 ceiling.
+    direct_batch = RealPersistentBatch(TorchEagerPlatform(), max_rows=2, max_context_len=32, page_size=16)
+    ok_kv = type("Store", (), {"capacity": lambda _s: 3 * 10 ** 9})()
+    ok_slot = type("Store", (), {"capacity": lambda _s: 3 * 10 ** 9})()
+    direct_exe = PyTorchExecutor(TorchEagerPlatform(), direct_batch, cast(Any, p32.plans), _SamplerStub(),
+                                 {"kv.paged": ok_kv, "swa.slots": ok_slot})
+    direct_batch.prepare(["swa.slots"])
+    assert direct_exe.capacity().items == {"kv.paged": 3 * 10 ** 9, "swa.slots": 3 * 10 ** 9}
+    assert direct_batch.binding.buffers()["req_to_token"].dtype == torch.int64
+    assert direct_batch.binding.buffers()["slots.swa.slots"].dtype == torch.int64
+
+    over_kv = type("Store", (), {"capacity": lambda _s: max_i64_pages + 1})()
+    with pytest.raises(ValueError, match="int64 slot"):
+        PyTorchExecutor(TorchEagerPlatform(), direct_batch, cast(Any, p32.plans), _SamplerStub(),
+                        {"kv.paged": over_kv})
+    over_slot = type("Store", (), {"capacity": lambda _s: 1 << 63})()
+    with pytest.raises(ValueError, match="int64 slot"):
+        PyTorchExecutor(TorchEagerPlatform(), direct_batch, cast(Any, p32.plans), _SamplerStub(),
+                        {"swa.slots": over_slot}, capacity_limits={"swa.slots": 1 << 63})
+    with pytest.raises(ValueError, match="non-negative"):
+        PyTorchExecutor(TorchEagerPlatform(), direct_batch, cast(Any, p32.plans), _SamplerStub(),
+                        {"swa.slots": ok_slot}, capacity_limits={"swa.slots": -1})
+
+    # 4. Atomic store capacity rejection leaves batch tables, spec buffers, and generation unchanged.
+    atomic_batch = RealPersistentBatch(TorchEagerPlatform(), max_rows=2, max_context_len=32, page_size=16)
+    atomic_batch.prepare_spec(3, 8, "f32")
+    atomic_batch.binding.buffers()["spec.hidden"].fill_(9.0)
+    atomic_gen_before = atomic_batch.binding.generation
+    bad_slot_neg = type("Store", (), {"capacity": lambda _s: -1})()
+    with pytest.raises(ValueError, match="int64 slot limit"):
+        PyTorchExecutor(TorchEagerPlatform(), atomic_batch, cast(Any, p32.plans), _SamplerStub(),
+                        {"kv.paged": ok_kv, "swa.slots": bad_slot_neg})
+    bad_spec_model = type(
+        "BadSpecM", (),
+        {
+            "assembly": Assembly(["layers.custom_attn@1"], decls, []),
+            "backends": {"layers.custom_attn@1": attn_proxy},
+            "stores": {"kv.paged": ok_kv, "swa.slots": bad_slot_neg},
+            "draft_tokens": 4,
+            "hidden_size": 8,
+            "dtype": "f32",
+        },
+    )()
+    with pytest.raises(ValueError, match="int64 slot limit"):
+        PlanUnit(_FakeCtx({
+            "model@1": _proxy("model@1", bad_spec_model),
+            "kernels.catalog@1": _proxy("kernels.catalog@1", _FakeCatalog()),
+            "worker.batch@1": _proxy("worker.batch@1", atomic_batch),
+            "state.weights@1": _proxy("state.weights@1", object()),
+        }), plan_cfg)
+    assert atomic_batch.binding.buffers()["req_to_token"].dtype == torch.int32
+    assert atomic_batch.binding.generation == atomic_gen_before
+    assert atomic_batch.spec == (3, 8, "f32")
+    assert float(atomic_batch.binding.buffers()["spec.hidden"][0, 0].item()) == 9.0
+    atomic_batch.free()
+
+    # 5. Dynamic promotion mid-submit invalidates a captured GraphPlan instead of replaying stale buffers,
+    # and StateCopy out-of-capacity IDs fail before mutating batch.rows.
+    from core.contracts.records import StateCopy
+    from core.plan.graph import Dependencies, GraphPlan
+
+    dyn_batch = RealPersistentBatch(TorchEagerPlatform(), max_rows=2, max_context_len=32, page_size=16)
+
+    class _TableReadingModel:
+        def __init__(self, b: RealPersistentBatch) -> None:
+            self.b = b
+            self.last_slot_seen = -1
+
+        def forward(self, input_ids: Tensor, positions: Tensor, last_index: Tensor) -> Tensor:
+            r2t = self.b.binding.buffers()["req_to_token"]
+            self.last_slot_seen = int(r2t[1, 0].item())
+            return torch.zeros((last_index.shape[0], 8))
+
+    class _CpuRecorder:
+        from contextlib import contextmanager
+
+        @contextmanager
+        def warmup(self) -> Any:
+            yield
+
+        @contextmanager
+        def capture(self) -> Any:
+            captured_r2t = dyn_batch.binding.buffers()["req_to_token"]
+
+            class _FakeGraph:
+                def replay(self) -> None:
+                    with torch.inference_mode():
+                        tr_model.last_slot_seen = int(captured_r2t[1, 0].item())
+                        assert g1.output is not None
+                        g1.output.zero_()
+
+                def close(self) -> None:
+                    pass
+
+            yield _FakeGraph()
+
+    tr_model = _TableReadingModel(dyn_batch)
+    plain_b = _PlainBackend("attn")
+    small_store = type("Store", (), {"capacity": lambda _s: 16, "scratch": lambda _s: [0],
+                                     "clear": lambda _s, _ids: None, "copy": lambda _s, _a, _b: None,
+                                     "bind": lambda _s, _l: _DummyBinding()})()
+    dyn_batch_proxy = _proxy("worker.batch@1", dyn_batch)
+    cat_proxy = _proxy("kernels.catalog@1", _FakeCatalog())
+    g1 = GraphPlan(1, torch.device("cpu"), [plain_b])
+    g1.capture(dyn_batch, tr_model, [small_store], _CpuRecorder())
+    dyn_plans = Plans(tr_model, [plain_b], required=False)
+    dyn_plans.graphs = {1: g1}
+    dyn_plans.deps = Dependencies([dyn_batch_proxy], [lambda: dyn_batch.binding], cat_proxy)
+    dyn_exe = PyTorchExecutor(TorchEagerPlatform(), dyn_batch, dyn_plans, _SamplerStub(),
+                              {"kv.paged": type("S", (), {"capacity": lambda _s: max_i64_pages,
+                                                          "clear": lambda _s, _ids: None,
+                                                          "copy": lambda _s, _a, _b: None})()})
+    # Reset back to i32 before submit to exercise dynamic promotion during submit().
+    dyn_batch.ensure_capacity("kv.paged", 16)
+    g1.capture(dyn_batch, tr_model, [small_store], _CpuRecorder())
+    dyn_plans.deps = Dependencies([dyn_batch_proxy], [lambda: dyn_batch.binding], cat_proxy)
+
+    sp = SamplingParams(temperature=0.0)
+    dyn_exe.submit(
+        1,
+        RowDelta([AddedRow(0, 10, sp)], full=True),
+        BatchPlan(Column.of("i32", [0]), Column.of("i32", [1]), Column.of("i32", [0]),
+                  Column.of("i64", [5]), Column.of("u8", [0]), "prefill", 0, 0),
+        StateOps(assign=[StateAssign("kv.paged", Column.of("i32", [0]), Column.of("i32", [0, 1]),
+                                     Column.of("i32", [0]))]),
+    )
+    # Decode step dynamically promotes req_to_token to int64 -> must NOT replay stale i32 graph!
+    dyn_exe.submit(
+        2,
+        RowDelta(),
+        BatchPlan(Column.of("i32", [0]), Column.of("i32", [1]), Column.of("i32", [16]),
+                  Column.of("i64", []), Column.of("u8", [1]), "decode", 1, 0),
+        StateOps(assign=[StateAssign("kv.paged", Column.of("i32", [0]), Column.of("i32", [0, 1]),
+                                     Column.of("i32", [max_i32_pages]))]),
+    )
+    assert dyn_batch.binding.buffers()["req_to_token"].dtype == torch.int64
+    assert tr_model.last_slot_seen == 16  # eager forward ran on the new int64 table
+
+    # Out-of-capacity StateCopy in submit() fails before mutating dyn_batch.rows.
+    capped_exe = PyTorchExecutor(TorchEagerPlatform(), dyn_batch, dyn_plans, _SamplerStub(),
+                                 {"kv.paged": small_store})
+    with pytest.raises(ValueError, match="outside store capacity"):
+        capped_exe.submit(
+            3,
+            RowDelta([AddedRow(1, 99, sp)]),
+            BatchPlan(Column.of("i32", [1]), Column.of("i32", [1]), Column.of("i32", [0]),
+                      Column.of("i64", [7]), Column.of("u8", [0]), "prefill", 0, 0),
+            StateOps(copy=[StateCopy("kv.paged", "before", Column.of("i32", [0]), Column.of("i32", [16]))]),
+        )
+    assert 1 not in dyn_batch.rows
+
+    # 6. DraftChainGraphPlan rejects int32 out_loc layout buffers when req_to_token is int64.
+    class _NarrowDraftBackend(_PlainBackend):
+        def supports_draft_chain_dev(self, device: Any) -> bool:
+            return True
+
+        def draft_graph_layout(self, size: int) -> Any:
+            return type("L", (), {
+                "row_indices": torch.ones(size, dtype=torch.int64),
+                "out_loc": torch.zeros(size, dtype=torch.int32),
+                "token_seq_lens": torch.ones(size, dtype=torch.int32),
+            })()
+
+        def prepare_draft_chain_dev(self, batch: Any, size: int, idx_dev: Tensor) -> bool:
+            return True
+
+    dyn_batch.prepare_spec(4, 8, "f32")
+    dcg = DraftChainGraphPlan(1, 4, torch.device("cpu"), [_NarrowDraftBackend("narrow")])
+    with pytest.raises(ValueError, match="torch.int64"):
+        dcg._forward_chain(cast(Any, dyn_batch), object())
+
+    # 7. Device-table update failure during batch.apply() invalidates batch on both populated and empty submit.
+    from core.contracts.records import Resync
+
+    for empty_step in (False, True):
+        fail_batch = RealPersistentBatch(TorchEagerPlatform(), max_rows=2, max_context_len=32, page_size=16)
+        fail_exe = PyTorchExecutor(TorchEagerPlatform(), fail_batch, dyn_plans, _SamplerStub(),
+                                   {"kv.paged": type("S", (), {"capacity": lambda _s: max_i64_pages,
+                                                               "clear": lambda _s, _ids: None,
+                                                               "copy": lambda _s, _a, _b: None})()})
+        fail_batch.apply(RowDelta([AddedRow(0, 10, sp)], full=True), StateOps())
+        fail_batch.set_triton_all_page_assign(True)
+
+        def boom_assign(*_args: Any) -> None:
+            raise RuntimeError("simulated device table update failure")
+
+        fail_batch._assign_pages_fn = boom_assign
+        step_plan = (
+            BatchPlan(Column.of("i32", []), Column.of("i32", []), Column.of("i32", []),
+                      Column.of("i64", []), Column.of("u8", []), "decode", 0, 0)
+            if empty_step else
+            BatchPlan(Column.of("i32", [0]), Column.of("i32", [1]), Column.of("i32", [0]),
+                      Column.of("i64", [5]), Column.of("u8", [0]), "prefill", 0, 0)
+        )
+        with pytest.raises(RuntimeError, match="simulated device table update failure"):
+            fail_exe.submit(
+                1,
+                RowDelta(),
+                step_plan,
+                StateOps(assign=[StateAssign("kv.paged", Column.of("i32", [0]), Column.of("i32", [0, 1]),
+                                             Column.of("i64", [3 * 10 ** 9]))]),
+            )
+        fail_batch._assign_pages_fn = None
+        assert fail_batch.rows[0].ids["kv.paged"] == [3 * 10 ** 9]
+        assert fail_batch.rebuilt
+        res = fail_exe.submit(
+            2,
+            RowDelta(),
+            BatchPlan(Column.of("i32", [0]), Column.of("i32", [1]), Column.of("i32", [0]),
+                      Column.of("i64", [5]), Column.of("u8", [0]), "prefill", 0, 0),
+            StateOps(),
+        )
+        assert isinstance(res, Resync)
+        fail_batch.free()
+
+    dyn_batch.free()
+    assert exe_cfg is not None
+    direct_batch.free()
+
+
 def test_dynamic_runtime_probing_and_deploy_helpers(tmp_path: Path) -> None:
     """Package runtime probing is data-driven and deploy CLI helpers are model-agnostic."""
     pkg = PackageManifest(

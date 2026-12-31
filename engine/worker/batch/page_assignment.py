@@ -10,14 +10,15 @@ import triton.language as tl
 @triton.jit  # pyright: ignore[reportAttributeAccessIssue]
 def _assign(Table, Packet, row_stride, nrows, PAGE: tl.constexpr, BLOCK: tl.constexpr):
     seq = tl.program_id(1)
-    row = tl.load(Packet + seq * 4)
-    dest_page = tl.load(Packet + seq * 4 + 1)
-    begin = tl.load(Packet + seq * 4 + 2)
-    count = tl.load(Packet + seq * 4 + 3)
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = tl.load(Packet + seq * 4).to(tl.int64)
+    dest_page = tl.load(Packet + seq * 4 + 1).to(tl.int64)
+    begin = tl.load(Packet + seq * 4 + 2).to(tl.int64)
+    count = tl.load(Packet + seq * 4 + 3).to(tl.int64)
+    lanes = tl.arange(0, BLOCK).to(tl.int64)
+    i = (lanes * 0 + tl.program_id(0)) * BLOCK + lanes
     valid = i < count * PAGE
-    page = tl.load(Packet + 4 * nrows + begin + i // PAGE, mask=valid, other=0) + 1
-    tl.store(Table + row.to(tl.int64) * row_stride + dest_page * PAGE + i, page * PAGE + i % PAGE, valid)
+    page = tl.load(Packet + 4 * nrows + begin + i // PAGE, mask=valid, other=0).to(tl.int64) + 1
+    tl.store(Table + row * row_stride + dest_page * PAGE + i, page * PAGE + i % PAGE, valid)
 
 
 def assign_pages(table: torch.Tensor, packet: torch.Tensor, nrows: int, max_pages: int, page_size: int) -> None:

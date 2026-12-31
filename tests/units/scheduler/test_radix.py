@@ -491,3 +491,35 @@ def test_declarative_custom_slot_kind_track_and_snapshot_modes() -> None:
             StateDecl("ring.slots", 1, {"r": ((8, 8), "u8")}, "slot",
                       checkpoint_mode="snapshot", slots_per_request=2),
         ])
+
+
+@pytest.mark.covers(edges=("state", "call"), kinds=("state",))
+def test_radix_ledger_supports_int64_capacities_and_enforces_bounds_atomically() -> None:
+    max_i64_pages = (1 << 63) // PAGE - 1
+    max_i64_slots = (1 << 63) - 1
+
+    led = RadixLedger(DECLS)
+    led.set_capacity({KV: 3 * 10 ** 9, GDN: 3 * 10 ** 9})
+    admitted = led.admit(1, list(range(PAGE)), PAGE, 1)
+    assert admitted is not None and admitted.items[KV] == [3 * 10 ** 9 - 1]
+    assert admitted.items[GDN][0] > (1 << 31)
+    led.cancel(1, 1)
+
+    led.set_capacity({KV: max_i64_pages, GDN: max_i64_slots})
+    edge = led.admit(2, list(range(PAGE)), PAGE, 1)
+    assert edge is not None and (edge.items[KV][0] + 1) * PAGE + (PAGE - 1) == (1 << 63) - 1
+    led.cancel(2, 1)
+
+    led.set_capacity({KV: 32, GDN: 20})
+    with pytest.raises(ValueError, match="int64 slot limit"):
+        led.set_capacity({KV: max_i64_pages + 1, GDN: 20})
+    with pytest.raises(ValueError, match="int64 slot limit"):
+        led.set_capacity({KV: 32, GDN: max_i64_slots + 1})
+    assert led.capacity == {KV: 32, GDN: 20}
+
+    # Busy RadixLedger growth to int64 limits stays O(1) and passes check().
+    assert led.admit(3, list(range(PAGE)), PAGE, 1) is not None
+    led.set_capacity({KV: max_i64_pages, GDN: max_i64_slots})
+    grown = led.admit(4, list(range(100, 100 + PAGE)), PAGE, 2)
+    assert grown is not None and grown.items[KV] == [max_i64_pages - 1]
+    assert led.check() == []

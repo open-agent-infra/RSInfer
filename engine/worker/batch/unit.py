@@ -214,6 +214,31 @@ class _BatchUploadRing:
         self._submit_copy(dev_i32, host_i32, slot)
         return dev_i32, slot
 
+    def upload_packet_and_ids_i64(self, header: array[int], ids_bytes: bytes | memoryview) -> tuple[torch.Tensor, int]:
+        hdr_mv = memoryview(header).cast("B")
+        ids_mv = memoryview(ids_bytes).cast("B")
+        hdr_nbytes = len(hdr_mv)
+        ids_nbytes = len(ids_mv)
+        total_nbytes = hdr_nbytes + ids_nbytes
+        total_i64 = total_nbytes // 8
+        slot = self._next_slot()
+        dst_u8 = memoryview(self.host_u8[slot])
+        dst_u8[:hdr_nbytes] = hdr_mv
+        dst_u8[hdr_nbytes:total_nbytes] = ids_mv
+        host_i64 = self.host[slot, :total_i64]
+        dev_i64 = self.device[slot, :total_i64]
+        self._submit_copy(dev_i64, host_i64, slot)
+        return dev_i64, slot
+
+    def upload_bytes_i64(self, raw_bytes: bytes | memoryview, count: int) -> tuple[torch.Tensor, int]:
+        nbytes = count * 8
+        slot = self._next_slot()
+        memoryview(self.host_u8[slot])[:nbytes] = memoryview(raw_bytes).cast("B")[:nbytes]
+        host_i64 = self.host[slot, :count]
+        dev_i64 = self.device[slot, :count]
+        self._submit_copy(dev_i64, host_i64, slot)
+        return dev_i64, slot
+
     def upload_i64_triples(self, spans: Sequence[tuple[int, int, int]]) -> tuple[torch.Tensor, int]:
         k = len(spans)
         flat = array("q")
@@ -299,9 +324,13 @@ class PersistentBatch:
     tracks: dict[str, tuple[list[int], list[int], list[int]]] = field(
         default_factory=dict[str, tuple[list[int], list[int], list[int]]])
     """The step's ``StateOps.track`` per kind: rows, destination items, positions."""
-    _page_cols: tuple[torch.device, torch.Tensor] | None = None
+    _page_cols: tuple[torch.device, torch.dtype, torch.Tensor] | None = None
     paged_kinds: set[str] = field(default_factory=lambda: {DEFAULT_PAGED_KIND})
     """State kinds backed by ``req_to_token`` pages (request-lifetime kinds)."""
+    _named_buffers: dict[str, Any] = field(default_factory=dict[str, Any])
+    _slot_dtypes: dict[str, str] = field(default_factory=dict[str, str])
+    _paged_capacities: dict[str, int] = field(default_factory=dict[str, int])
+    _paged_dtype: str = "i32"
     _expand_pages_on_device: bool = False
     fast_assign_ring: bool = False
     triton_all_page_assign: bool = False
@@ -327,14 +356,56 @@ class PersistentBatch:
     _retired_budget_waits: int = 0
 
     def __post_init__(self) -> None:
+        if self.page_size <= 0 or (1 << 63) // self.page_size - 1 < 1:
+            raise ValueError(f"page_size={self.page_size} is outside the positive int64 slot range")
         # +1 padding row at index 0: padded batches read and write there harmlessly.
-        self._alloc("req_to_token", (self.max_rows + 1, self.max_pages * self.page_size), "i32")
+        self._alloc("req_to_token", (self.max_rows + 1, self.max_pages * self.page_size), self._paged_dtype)
         self._alloc("last_token", (self.max_rows + 1,), "i64")
         self._expand_pages_on_device = self.tensors["req_to_token"].is_cuda and find_spec("triton") is not None
 
     def register_paged(self, kind: str) -> None:
         """Mark ``kind`` as a paged state kind stored in ``req_to_token``."""
+        if not self.rows:
+            for stale in list(self._paged_capacities):
+                if stale != kind:
+                    del self._paged_capacities[stale]
+                    self.paged_kinds.discard(stale)
         self.paged_kinds.add(kind)
+
+    def set_paged_kinds(self, kinds: Sequence[str]) -> None:
+        """Replace the active paged state kinds stored in ``req_to_token``."""
+        active = set(kinds)
+        for stale in list(self._paged_capacities):
+            if stale not in active:
+                del self._paged_capacities[stale]
+        self.paged_kinds = active if active else {DEFAULT_PAGED_KIND}
+        max_i32 = (1 << 31) // self.page_size - 1
+        if not self.rows and all(c <= max_i32 for c in self._paged_capacities.values()):
+            self._paged_dtype = "i32"
+            self._set_index_dtype("req_to_token", "i32")
+
+    def ensure_capacity(self, kind: str, capacity: int) -> None:
+        """Size ``req_to_token`` or ``slots.<kind>`` index width (``int32`` vs ``int64``) for ``capacity``."""
+        width = self.page_size if kind in self.paged_kinds else 1
+        max_i64 = (1 << 63) // width - 1
+        if capacity < 0 or capacity > max_i64:
+            raise ValueError(f"{kind} capacity {capacity} outside int64 slot range [0, {max_i64}]")
+        max_i32 = (1 << 31) // width - 1
+        if kind in self.paged_kinds:
+            self._paged_capacities[kind] = capacity
+            if capacity > max_i32:
+                self._paged_dtype = "i64"
+                self._set_index_dtype("req_to_token", "i64")
+            elif not self.rows and all(c <= max_i32 for c in self._paged_capacities.values()):
+                self._paged_dtype = "i32"
+                self._set_index_dtype("req_to_token", "i32")
+        else:
+            if capacity > max_i32:
+                self._slot_dtypes[kind] = "i64"
+                self._set_index_dtype(f"slots.{kind}", "i64")
+            elif not self.rows:
+                self._slot_dtypes[kind] = "i32"
+                self._set_index_dtype(f"slots.{kind}", "i32")
 
     def _active_ring_bytes(self) -> int:
         return sum(r.ring_bytes for r in self._upload_rings.values())
@@ -516,8 +587,26 @@ class PersistentBatch:
     def _alloc(self, name: str, shape: tuple[int, ...], dtype: str) -> torch.Tensor:
         buf = self.platform.alloc(0, 0, shape=shape, dtype=dtype)
         self.allocated.append(buf)
+        self._named_buffers[name] = buf
         self.tensors[name] = self.platform.tensor(buf)
         return self.tensors[name]
+
+    def _set_index_dtype(self, name: str, dtype: str) -> None:
+        old_t = self.tensors.get(name)
+        target_torch = torch.int64 if dtype == "i64" else torch.int32
+        if old_t is None or old_t.dtype == target_torch:
+            return
+        self.drain_uploads()
+        new_buf = self.platform.alloc(0, 0, shape=tuple(old_t.shape), dtype=dtype)
+        new_t = self.platform.tensor(new_buf)
+        new_t.copy_(old_t)
+        old_buf = self._named_buffers[name]
+        idx = self.allocated.index(old_buf)
+        self.allocated[idx] = new_buf
+        self._named_buffers[name] = new_buf
+        self.tensors[name] = new_t
+        self.platform.free(old_buf)
+        self.generation += 1
 
     @property
     def binding(self) -> Tables:
@@ -582,11 +671,19 @@ class PersistentBatch:
     def apply(self, delta: RowDelta, state: StateOps) -> None:
         self._kv_last_step_pages = 0
         if not delta.full and not len(delta.removed) and not delta.added and not state.assign:
+            if state.track or state.copy:
+                self._within_limits(delta, state)
             self.tracks = ({t.kind: ([int(x) for x in t.rows.values()], [int(x) for x in t.dst.values()],
                                      [int(x) for x in t.upto.values()]) for t in state.track}
                            if state.track else {})
             return
-        self._within_limits(delta, state)
+        widen_paged, widen_slots = self._within_limits(delta, state)
+        if widen_paged:
+            self._paged_dtype = "i64"
+            self._set_index_dtype("req_to_token", "i64")
+        for slot_kind in widen_slots:
+            self._slot_dtypes[slot_kind] = "i64"
+            self._set_index_dtype(f"slots.{slot_kind}", "i64")
         if delta.full:
             self.rows.clear()
             self.rebuilt = False
@@ -614,9 +711,10 @@ class PersistentBatch:
                     grid = -upto
         return grid
 
-    def _within_limits(self, delta: RowDelta, state: StateOps) -> None:
+    def _within_limits(self, delta: RowDelta, state: StateOps) -> tuple[bool, list[str]]:
         """What ``apply`` cannot do, found before it changes anything: a row outside the batch,
-        items for a row it does not have, more pages than one row holds."""
+        items for a row it does not have, more pages than one row holds, or item ids outside signed
+        ``int64`` physical slot indexing. Returns which tables must widen to ``int64``."""
         active: set[int] = set() if delta.full else set(self.rows)
         pages: dict[tuple[int, str], int] = (
             {} if delta.full else {(r, k): len(ids) for r, row in self.rows.items()
@@ -633,6 +731,8 @@ class PersistentBatch:
             for k in self.paged_kinds:
                 pages[(a.row, k)] = 0
         int_dtypes = ("u8", "i32", "i64")
+        widen_paged = False
+        widen_slots: list[str] = []
         for assign in state.assign:
             if (
                 assign.rows.dtype not in int_dtypes
@@ -645,18 +745,82 @@ class PersistentBatch:
             if len(offsets) != len(r_vals) + 1:
                 raise ValueError(f"StateAssign({assign.kind}) offsets length must equal len(rows) + 1")
             n_ids = len(assign.ids)
+            is_paged = assign.kind in self.paged_kinds
             for i, r in enumerate(r_vals):
                 if r not in active:
                     raise ValueError(f"row {r} is given {assign.kind} items but is not in the batch")
                 a, b = offsets[i], offsets[i + 1]
                 if a < 0 or b < a or b > n_ids:
                     raise ValueError(f"StateAssign({assign.kind}) slice [{a}:{b}] out of bounds for {n_ids} ids")
-                if assign.kind in self.paged_kinds:
+                if is_paged:
                     cur = pages.get((r, assign.kind), 0) + (b - a)
                     pages[(r, assign.kind)] = cur
                     if cur > self.max_pages:
                         raise ValueError(f"row {r} would hold {cur} pages of {self.page_size} tokens, more than "
                                          f"{self.max_context_len} tokens")
+            if r_vals and offsets[-1] > offsets[0]:
+                lo, hi = offsets[0], offsets[-1]
+                width = self.page_size if is_paged else 1
+                max_i64 = (1 << 63) // width - 1
+                max_i32 = (1 << 31) // width - 1
+                if assign.ids.dtype == "u8":
+                    hi_val = max(memoryview(assign.ids.data)[lo:hi]) if max_i32 <= 256 else 0
+                    lo_val = 0
+                elif hi - lo <= 16:
+                    code = "i" if assign.ids.dtype == "i32" else "q"
+                    mv = memoryview(assign.ids.data).cast(code)[lo:hi]
+                    lo_val = hi_val = int(mv[0])
+                    for val in mv[1:]:
+                        iv = int(val)
+                        if iv < lo_val:
+                            lo_val = iv
+                        elif iv > hi_val:
+                            hi_val = iv
+                else:
+                    step = 4 if assign.ids.dtype == "i32" else 8
+                    tdtype = torch.int32 if assign.ids.dtype == "i32" else torch.int64
+                    raw_slice = bytearray(memoryview(assign.ids.data)[lo * step:hi * step])
+                    lo_t, hi_t = torch.frombuffer(raw_slice, dtype=tdtype).aminmax()
+                    lo_val, hi_val = int(lo_t.item()), int(hi_t.item())
+                if lo_val < 0 or hi_val >= max_i64:
+                    raise ValueError(f"StateAssign({assign.kind}) id outside int64 slot range [0, {max_i64})")
+                if hi_val >= max_i32:
+                    if is_paged:
+                        widen_paged = True
+                    elif assign.kind not in widen_slots:
+                        widen_slots.append(assign.kind)
+        for track in state.track:
+            if (
+                track.rows.dtype not in int_dtypes
+                or track.dst.dtype not in int_dtypes
+                or track.upto.dtype not in int_dtypes
+            ):
+                raise ValueError(f"StateTrack({track.kind}) requires integer columns")
+            t_rows = [int(x) for x in track.rows.values()]
+            t_dst = [int(x) for x in track.dst.values()]
+            t_upto = [int(x) for x in track.upto.values()]
+            if not (len(t_rows) == len(t_dst) == len(t_upto)):
+                raise ValueError(f"StateTrack({track.kind}) column lengths disagree")
+            if any(r not in active for r in t_rows):
+                raise ValueError(f"StateTrack({track.kind}) names a row not in the batch")
+            t_width = self.page_size if track.kind in self.paged_kinds else 1
+            t_max = (1 << 63) // t_width - 1
+            if any(d < 0 or d >= t_max for d in t_dst):
+                raise ValueError(f"StateTrack({track.kind}) dst id outside int64 slot range [0, {t_max})")
+        for copy in state.copy:
+            if copy.when not in ("before", "after"):
+                raise ValueError(f"StateCopy({copy.kind}) has invalid timing {copy.when!r}")
+            if copy.src.dtype not in int_dtypes or copy.dst.dtype not in int_dtypes:
+                raise ValueError(f"StateCopy({copy.kind}) requires integer columns")
+            c_src = [int(x) for x in copy.src.values()]
+            c_dst = [int(x) for x in copy.dst.values()]
+            if len(c_src) != len(c_dst):
+                raise ValueError(f"StateCopy({copy.kind}) src and dst lengths disagree")
+            c_width = self.page_size if copy.kind in self.paged_kinds else 1
+            c_max = (1 << 63) // c_width - 1
+            if any(s < 0 or s >= c_max for s in c_src) or any(d < 0 or d >= c_max for d in c_dst):
+                raise ValueError(f"StateCopy({copy.kind}) id outside int64 slot range [0, {c_max})")
+        return widen_paged, widen_slots
 
     def prepare(self, kinds: Sequence[str]) -> None:
         """Allocate slot tables before capture; never replace an existing table."""
@@ -664,14 +828,14 @@ class PersistentBatch:
         for kind in kinds:
             name = f"slots.{kind}"
             if kind not in self.paged_kinds and name not in self.tensors:
-                self._alloc(name, (self.max_rows + 1,), "i32")
+                self._alloc(name, (self.max_rows + 1,), self._slot_dtypes.get(kind, "i32"))
                 self.generation += 1
 
-    def _page_arange(self, device: torch.device) -> torch.Tensor:
+    def _page_arange(self, device: torch.device, dtype: torch.dtype = torch.int32) -> torch.Tensor:
         cur = self._page_cols
-        if cur is None or cur[0] != device:
-            cur = self._page_cols = (device, torch.arange(self.page_size, dtype=torch.int32, device=device))
-        return cur[1]
+        if cur is None or cur[0] != device or cur[1] != dtype:
+            cur = self._page_cols = (device, dtype, torch.arange(self.page_size, dtype=dtype, device=device))
+        return cur[2]
 
     def _assign_batch(self, assign: StateAssign) -> None:
         min_triton_pages = 1 if self.triton_all_page_assign else 64
@@ -683,23 +847,42 @@ class PersistentBatch:
 
                 assign_fn = assign_pages
 
+            offsets_v = assign.offsets.values()
+            if len(offsets_v) < 2 or int(offsets_v[0]) == int(offsets_v[-1]):
+                return
+            lo_v, hi_v = int(offsets_v[0]), int(offsets_v[-1])
+            use_i64_packet = False
             if assign.ids.dtype == "i32":
                 ids_seq: memoryview | array[int] = memoryview(assign.ids.data).cast("i")
                 ids_raw_bytes: bytes | memoryview = assign.ids.data
-            else:
-                ids_seq = array("i", (int(x) for x in assign.ids.values()))
+                base_offset = 0
+            elif assign.ids.dtype == "u8":
+                ids_seq = array("i", memoryview(assign.ids.data)[lo_v:hi_v])
                 ids_raw_bytes = memoryview(ids_seq).cast("B")
-            offsets_v = assign.offsets.values()
-            packet = array("i")
+                base_offset = lo_v
+            else:
+                mv_q = memoryview(assign.ids.data).cast("q")[lo_v:hi_v]
+                raw_slice_q = bytearray(memoryview(assign.ids.data)[lo_v * 8:hi_v * 8])
+                max_q = int(torch.frombuffer(raw_slice_q, dtype=torch.int64).amax().item())
+                if max_q > (1 << 31) - 1:
+                    use_i64_packet = True
+                    ids_seq = mv_q
+                    ids_raw_bytes = mv_q.cast("B")
+                else:
+                    ids_seq = array("i", mv_q)
+                    ids_raw_bytes = memoryview(ids_seq).cast("B")
+                base_offset = lo_v
+            packet = array("q" if use_i64_packet else "i")
             longest = 0
             cu = 0
             for i, row in enumerate(assign.rows.values()):
                 begin, end = int(offsets_v[i]), int(offsets_v[i + 1])
                 if begin != end:
                     cnt = end - begin
+                    rel_begin = begin - base_offset
                     held = self.rows[int(row)].ids.setdefault(assign.kind, [])
-                    packet.extend((int(row) + 1, len(held), begin, cnt))
-                    held.extend(ids_seq[begin:end])
+                    packet.extend((int(row) + 1, len(held), rel_begin, cnt))
+                    held.extend(ids_seq[rel_begin:rel_begin + cnt])
                     cu += cnt
                     longest = max(longest, cnt)
             if longest:
@@ -712,11 +895,16 @@ class PersistentBatch:
                 self._kv_triton_calls += 1
                 nrows = len(packet) // 4
                 table = self.tensors["req_to_token"]
+                elem_bytes = 8 if use_i64_packet else 4
+                pkt_dtype = torch.int64 if use_i64_packet else torch.int32
                 if self.fast_assign_ring:
-                    need_bytes = len(packet) * 4 + len(ids_raw_bytes)
+                    need_bytes = len(packet) * elem_bytes + len(ids_raw_bytes)
                     ring = self._ring_for(table.device, need_bytes)
                     try:
-                        packed, slot = ring.upload_packet_and_ids_i32(packet, ids_raw_bytes)
+                        if use_i64_packet:
+                            packed, slot = ring.upload_packet_and_ids_i64(packet, ids_raw_bytes)
+                        else:
+                            packed, slot = ring.upload_packet_and_ids_i32(packet, ids_raw_bytes)
                         ring.begin_consume(slot)
                         assign_fn(table, packed, nrows, longest, self.page_size)
                         ring.record_consumed(slot)
@@ -724,30 +912,38 @@ class PersistentBatch:
                         self._quarantine_tainted_rings()
                 else:
                     packet.frombytes(ids_raw_bytes)
-                    packed = on_device(torch.frombuffer(packet, dtype=torch.int32), table.device)
+                    packed = on_device(torch.frombuffer(packet, dtype=pkt_dtype), table.device)
                     assign_fn(table, packed, nrows, longest, self.page_size)
             return
         r_list = [int(x) for x in assign.rows.values()]
         if not r_list:
             return
         offsets = [int(x) for x in assign.offsets.values()]
-        ids = [int(x) for x in assign.ids.values()]
+        if offsets[0] == offsets[-1]:
+            return
+        lo, hi = offsets[0], offsets[-1]
+        id_code = "i" if assign.ids.dtype == "i32" else ("q" if assign.ids.dtype == "i64" else "B")
+        ids = [int(x) for x in memoryview(assign.ids.data).cast(id_code)[lo:hi]]
         if assign.kind in self.paged_kinds:
             spans: list[tuple[int, int, int]] = []
-            packed_pages = array("i")
-            raw_i32_contiguous = assign.ids.dtype == "i32" and bool(offsets) and offsets[0] == 0
+            use_i64_ids = assign.ids.dtype == "i64" and max(ids) > (1 << 31) - 1
+            packed_pages = array("q" if use_i64_ids else "i")
+            raw_contiguous = (
+                (assign.ids.dtype == ("i64" if use_i64_ids else "i32"))
+                and bool(offsets) and offsets[0] == 0
+            )
             cu = 0
             for i, r in enumerate(r_list):
-                a, b = offsets[i], offsets[i + 1]
+                a, b = offsets[i] - lo, offsets[i + 1] - lo
                 cnt = b - a
                 held = self.rows[r].ids.setdefault(assign.kind, [])
                 if cnt > 0:
-                    if a != cu:
-                        raw_i32_contiguous = False
+                    if offsets[i] != cu:
+                        raw_contiguous = False
                     spans.append(((r + 1) * self.max_pages + len(held), cnt, cu))
                     cu += cnt
                     held.extend(ids[a:b])
-                    if not raw_i32_contiguous:
+                    if not raw_contiguous:
                         packed_pages.extend(ids[a:b])
             if not cu:
                 return
@@ -760,41 +956,52 @@ class PersistentBatch:
             self._kv_fallback_calls += 1
             r2t = self.tensors["req_to_token"]
             device = r2t.device
+            elem_bytes = 8 if use_i64_ids else 4
+            host_dtype = torch.int64 if use_i64_ids else torch.int32
             if self.fast_assign_ring:
-                need_bytes = max(cu * 4, len(spans) * 24)
+                need_bytes = max(cu * elem_bytes, len(spans) * 24)
                 ring = self._ring_for(device, need_bytes)
                 raw_src: bytes | memoryview = (
-                    assign.ids.data if raw_i32_contiguous else memoryview(packed_pages).cast("B")
+                    assign.ids.data if raw_contiguous else memoryview(packed_pages).cast("B")
                 )
                 try:
-                    pages_raw, slot_pages = ring.upload_bytes_i32(raw_src, cu)
+                    if use_i64_ids:
+                        pages_raw, slot_pages = ring.upload_bytes_i64(raw_src, cu)
+                    else:
+                        pages_raw, slot_pages = ring.upload_bytes_i32(raw_src, cu)
                     meta, slot_meta = ring.upload_i64_triples(spans)
                     ring.begin_consume(slot_pages)
                     ring.begin_consume(slot_meta)
-                    pages_dev = pages_raw + 1
+                    pages_dev = (pages_raw.to(torch.int64) if r2t.dtype == torch.int64 else pages_raw) + 1
                     seq = torch.repeat_interleave(torch.arange(len(spans), device=device), meta[:, 1], output_size=cu)
                     flat_idx = meta[:, 0][seq] + torch.arange(cu, device=device) - meta[:, 2][seq]
-                    r2t.view(-1, self.page_size)[flat_idx] = pages_dev[:, None] * self.page_size + self._page_arange(device)
+                    r2t.view(-1, self.page_size)[flat_idx] = (
+                        pages_dev[:, None] * self.page_size + self._page_arange(device, r2t.dtype)
+                    )
                     ring.record_consumed(slot_pages)
                     ring.record_consumed(slot_meta)
                 finally:
                     self._quarantine_tainted_rings()
             else:
-                if raw_i32_contiguous:
-                    pages_host = torch.frombuffer(bytearray(assign.ids.data), dtype=torch.int32)[:cu]
+                if raw_contiguous:
+                    pages_host = torch.frombuffer(bytearray(assign.ids.data), dtype=host_dtype)[:cu]
                 else:
-                    pages_host = torch.tensor(list(packed_pages), dtype=torch.int32)
-                pages_dev = on_device(pages_host, device) + 1
+                    pages_host = torch.tensor(list(packed_pages), dtype=host_dtype)
+                pages_uploaded = on_device(pages_host, device)
+                pages_dev = (pages_uploaded.to(torch.int64) if r2t.dtype == torch.int64 else pages_uploaded) + 1
                 meta = on_device(torch.tensor(spans, dtype=torch.int64), device)
                 seq = torch.repeat_interleave(torch.arange(len(spans), device=device), meta[:, 1], output_size=cu)
                 flat_idx = meta[:, 0][seq] + torch.arange(cu, device=device) - meta[:, 2][seq]
-                r2t.view(-1, self.page_size)[flat_idx] = pages_dev[:, None] * self.page_size + self._page_arange(device)
+                r2t.view(-1, self.page_size)[flat_idx] = (
+                    pages_dev[:, None] * self.page_size + self._page_arange(device, r2t.dtype)
+                )
             return
         name = f"slots.{assign.kind}"
-        self.prepare([assign.kind])
+        if name not in self.tensors:
+            self.prepare((*self.track_kinds, assign.kind))
         last_val_by_row: dict[int, int] = {}
         for i, r in enumerate(r_list):
-            a, b = offsets[i], offsets[i + 1]
+            a, b = offsets[i] - lo, offsets[i + 1] - lo
             if b > a:
                 held = self.rows[r].ids.setdefault(assign.kind, [])
                 held.extend(ids[a:b])
@@ -823,14 +1030,27 @@ class PersistentBatch:
     def prepare_spec(self, draft_tokens: int, hidden_size: int, dtype: str) -> None:
         """The speculation tables; kept when asked for the same again (a reloaded executor, or
         ``core.plan`` before it), made again when ``spec.num_draft_tokens`` or the model changed."""
+        if draft_tokens < 1 or hidden_size < 1:
+            raise ValueError(
+                f"speculative buffers require draft_tokens >= 1 and hidden_size >= 1, got {(draft_tokens, hidden_size)}"
+            )
         if self.spec == (draft_tokens, hidden_size, dtype):
             return
+        new_drafts = self.platform.alloc(0, 0, shape=(self.max_rows + 1, draft_tokens - 1), dtype="i64")
+        try:
+            new_hidden = self.platform.alloc(0, 0, shape=(self.max_rows + 1, hidden_size), dtype=dtype)
+        except BaseException:
+            self.platform.free(new_drafts)
+            raise
         for buf in self.spec_buffers:  # what graphs recorded over them went with the plan that had them
             self.allocated.remove(buf)
             self.platform.free(buf)
-        self._alloc("spec.drafts", (self.max_rows + 1, draft_tokens - 1), "i64")
-        self._alloc("spec.hidden", (self.max_rows + 1, hidden_size), dtype)
-        self.spec, self.spec_buffers = (draft_tokens, hidden_size, dtype), self.allocated[-2:]
+        self.allocated.extend((new_drafts, new_hidden))
+        self._named_buffers["spec.drafts"] = new_drafts
+        self._named_buffers["spec.hidden"] = new_hidden
+        self.tensors["spec.drafts"] = self.platform.tensor(new_drafts)
+        self.tensors["spec.hidden"] = self.platform.tensor(new_hidden)
+        self.spec, self.spec_buffers = (draft_tokens, hidden_size, dtype), [new_drafts, new_hidden]
         self.generation += 1
 
     def committed(self, row: int) -> int | None:
@@ -951,6 +1171,7 @@ class PersistentBatch:
         for buf in self.allocated:
             self.platform.free(buf)
         self.allocated.clear()
+        self._named_buffers.clear()
         self.tensors.clear()
 
 
