@@ -189,6 +189,50 @@ async def wait_for_steps(root: Path, cp: ControlPlane, version: int, cuda: bool)
     return [int(p) for p in pids if p is not None]
 
 
+async def _boot(root: Path, ws: Path, cuda: bool, backend: str, vmm: Path | None = None
+                ) -> tuple[ControlPlane, ControlClient, asyncio.subprocess.Process, zmq.asyncio.Context]:
+    root.mkdir(exist_ok=True, parents=True)
+    with socket.socket() as sock:
+        sock.bind((ADDRESS, 0))
+        address = f"tcp://{ADDRESS}:{sock.getsockname()[1]}"
+    env = {"TRIAL": str(root), **({"TRIAL_VMM": "1"} if vmm is not None else {})}
+    topo = Topology([HostSpec(HOST, ADDRESS, str(root / "snapshots"), gpus=[0, 1])], Mesh({"tp": 2}),
+                    [RankPlacement(i, HOST, i) for i in range(2)],
+                    [RoleSpec("worker", [UnitId("worker.comm"), UnitId("exercise")], per_rank=True,
+                              env=env, platform="cuda_graph" if cuda else "torch_eager"),
+                     RoleSpec("ingress", [UnitId("entry")], hosts=[HOST], leads_epochs=True, env=env)])
+    zctx = zmq.asyncio.Context()
+    cp = ControlPlane(zctx, host=HOST, bind=ADDRESS, state_dir=root / "control")
+    client = ControlClient(zctx, cp.address)
+    agent: asyncio.subprocess.Process | None = None
+    try:
+        await cp.start()
+        with (root / "agent.log").open("wb") as log:
+            agent = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "core.nodeagent", "--host", HOST, "--address", ADDRESS, "--supervisor", cp.address,
+                "--root", str(root / "snapshots"), "--run-root", str(root / "workers"),
+                "--platform", json.dumps({"name": backend}), start_new_session=True,
+                stdout=log, stderr=asyncio.subprocess.STDOUT)
+        (await cp.sup.wait_for_hosts([HOST], 15)).unwrap()
+        assert (await cp.boot(ingest(cp.blobs, ws), topo, {"comm.size": 2, "comm.rendezvous": address, "comm.device_backend": backend})).unwrap().status == "committed"
+    except BaseException:
+        await _stop(cp, client, agent, zctx)
+        raise
+    return cp, client, agent, zctx
+
+
+async def _stop(cp: ControlPlane, client: ControlClient, agent: asyncio.subprocess.Process | None,
+                zctx: zmq.asyncio.Context) -> None:
+    client.close()
+    await cp.sup.terminate_all()
+    cp.close()
+    if agent is not None:
+        if agent.returncode is None:
+            os.killpg(agent.pid, signal.SIGKILL)
+        await agent.wait()
+    zctx.destroy(linger=0)
+
+
 async def run_trial(root: Path, cuda: bool, vmm: Path | None = None) -> None:
     adopt_descendants()  # The test kills its node agent. Collect the ranks it leaves behind.
     root.mkdir(exist_ok=True, parents=True)
@@ -200,37 +244,12 @@ async def run_trial(root: Path, cuda: bool, vmm: Path | None = None) -> None:
         (dest / "__init__.py").touch()
         (dest / "unit.toml").write_text(manifest)
         (dest / "unit.py").write_text(code)
-
-    with socket.socket() as sock:
-        sock.bind((ADDRESS, 0))
-        address = f"tcp://{ADDRESS}:{sock.getsockname()[1]}"
-    env = {"TRIAL": str(root)}
     if vmm is not None:
         assert cuda
         shutil.copyfile(vmm, ws / "engine/exercise/mapping.py")
-        env["TRIAL_VMM"] = "1"
     backend = "nccl" if cuda else "gloo"
-    topo = Topology([HostSpec(HOST, ADDRESS, str(root / "snapshots"), gpus=[0, 1])], Mesh({"tp": 2}),
-                    [RankPlacement(i, HOST, i) for i in range(2)],
-                    [RoleSpec("worker", [UnitId("worker.comm"), UnitId("exercise")], per_rank=True,
-                              env=env, platform="cuda_graph" if cuda else "torch_eager"),
-                     RoleSpec("ingress", [UnitId("entry")], hosts=[HOST], leads_epochs=True, env=env)])
-    zctx = zmq.asyncio.Context()
-    cp = ControlPlane(zctx, host=HOST, bind=ADDRESS, state_dir=root / "control")
-    client = ControlClient(zctx, cp.address)
-    await cp.start()
-    with (root / "agent.log").open("wb") as log:
-        agent = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "core.nodeagent", "--host", HOST, "--address", ADDRESS, "--supervisor", cp.address,
-            "--root", str(root / "snapshots"), "--run-root", str(root / "workers"),
-            "--platform", json.dumps({"name": backend}), start_new_session=True,
-            stdout=log, stderr=asyncio.subprocess.STDOUT)
+    cp, client, agent, zctx = await _boot(root, ws, cuda, backend, vmm)
     try:
-        (await cp.sup.wait_for_hosts([HOST], 15)).unwrap()
-        started = (await cp.boot(ingest(cp.blobs, ws), topo, {
-            "comm.size": 2, "comm.rendezvous": address, "comm.device_backend": backend,
-        })).unwrap()
-        assert started.status == "committed", started
         pids = await wait_for_steps(root, cp, 1, cuda)
         timeout = cp.sup.tun.heartbeat_timeout_s
         initial = cp.coord.identity
@@ -270,10 +289,9 @@ async def run_trial(root: Path, cuda: bool, vmm: Path | None = None) -> None:
                     assert len(mapped) == version and len(set(mapped)) == 1, mapped
                     print("VMM handoff", version, initial, pids[rank], mapped[-1], flush=True)
 
-        cases = ["before", "ok", "error", "death"]
+        cases = ["before", "error", "death"]
         if cuda:
             cases.append("sticky")
-        cases.append("commit")
         for fault in cases:
             start = time.monotonic()
             request = StateRequest(UnitId("exercise"), "reduce", {"fault": fault})
@@ -284,14 +302,10 @@ async def run_trial(root: Path, cuda: bool, vmm: Path | None = None) -> None:
             events = [(k, d) for cid, k, d in cp.log.events() if cid == result.change_id]
             print(fault, result.status, round(elapsed, 3), pids, "->", new, result.diagnostics, events, flush=True)
             assert not cp.coord.recovery_required and cp.coord.identity == initial
-            assert result.status == ("committed" if fault in ("ok", "commit") else "aborted")
-            assert (new == pids) == (fault in ("before", "ok"))
-            if fault in ("error", "death", "sticky", "commit"):
-                if fault == "commit":
-                    assert cp.log.decision(result.change_id) == "commit"
-                    assert "change.commit_hook_failed" in str(events)
-                else:
-                    assert f"enqueued {fault}" in (root / "rank-0").read_text()
+            assert result.status == "aborted"
+            assert (new == pids) == (fault == "before")
+            if fault in ("error", "death", "sticky"):
+                assert f"enqueued {fault}" in (root / "rank-0").read_text()
                 assert not set(new) & set(pids)
                 if fault == "sticky":
                     assert "missing device assert" not in str(result.diagnostics)
@@ -321,6 +335,9 @@ async def run_trial(root: Path, cuda: bool, vmm: Path | None = None) -> None:
         forward = await wait_for_steps(root, cp, version + 1, cuda)
         assert not set(pids) & set(forward)
         print("lost commit ack: recovered forward", cp.coord.identity, forward, flush=True)
+        async with asyncio.timeout(50):
+            ok_res = await cp.coord.submit(ChangeSet(cp.coord.identity, state=[StateRequest(UnitId("exercise"), "reduce", {"fault": "ok"})], state_only=True))
+        assert ok_res.status == "committed" and ok_res.state_version == 1 and not cp.coord.recovery_required and forward == await wait_for_steps(root, cp, version + 1, cuda)
         start = time.monotonic()
         agent.kill()
         await agent.wait()
@@ -338,15 +355,20 @@ async def run_trial(root: Path, cuda: bool, vmm: Path | None = None) -> None:
                         break
                     await asyncio.sleep(0.02)
         print("reaped after agent death", forward, flush=True)
-        print("PASS", backend, flush=True)
     finally:
-        client.close()
-        await cp.sup.terminate_all()
-        cp.close()
-        if agent.returncode is None:
-            os.killpg(agent.pid, signal.SIGKILL)
-        await agent.wait()
-        zctx.destroy(linger=0)
+        await _stop(cp, client, agent, zctx)
+    cp2, client2, agent2, zctx2 = await _boot(root / "commit-fence", ws, cuda, backend)
+    try:
+        async with asyncio.timeout(50):
+            res = await cp2.coord.submit(ChangeSet(cp2.coord.identity, state=[StateRequest(UnitId("exercise"), "reduce", {"fault": "commit"})], state_only=True))
+        events = [(k, d) for cid, k, d in cp2.log.events() if cid == res.change_id]
+        assert res.status == "failed" and cp2.coord.recovery_required and cp2.coord.fatal.is_set()
+        assert res.state_version == 0 and cp2.coord.state_version == 0 and cp2.log.decision(res.change_id) == "commit"
+        assert "change.commit_hook_failed" in str(events) and any(d.code == "change.state_lost_on_rebuild" for d in res.diagnostics)
+        assert [k for k, _ in events if k.startswith("group_")] == ["group_ready", "group_revoked"] and all(s.state != "RUNNING" for s in cp2.sup.status())
+    finally:
+        await _stop(cp2, client2, agent2, zctx2)
+    print("PASS", backend, flush=True)
 
 
 if __name__ == "__main__":

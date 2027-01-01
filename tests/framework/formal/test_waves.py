@@ -159,7 +159,8 @@ def test_mesh_replacement_is_one_fenced_rendezvous(harness: Harness, tmp_path: P
         h.sup.procs[p].state = "STOPPED"
         return Ok(None)
 
-    async def launch(s: ProcessPlan, identity: Identity, topo: Topology, *, start_paused: bool) -> Result[None]:
+    async def launch(s: ProcessPlan, identity: Identity, topo: Topology, *,
+                     start_paused: bool, env: dict[str, str] | None = None) -> Result[None]:
         assert start_paused and identity == NEW and topo == dst
         assert not alive, f"new group started before old ranks {alive} were fenced"
         starts.add(s.proc)
@@ -287,7 +288,8 @@ def test_explicit_resize_plan_keeps_intersection_alive(harness: Harness, monkeyp
         h.sup.procs[extra] = _Proc(DesiredProc(extra, [], [], {}), ProcSpec(extra, OLD, plan, "", ""), "RUNNING")
     changed: list[ProcId] = []
 
-    async def launch(s: ProcessPlan, identity: Identity, topo: Topology, *, start_paused: bool) -> Result[None]:
+    async def launch(s: ProcessPlan, identity: Identity, topo: Topology, *,
+                     start_paused: bool, env: dict[str, str] | None = None) -> Result[None]:
         assert growth and s == plan and topo == dst and start_paused
         assert all(host.paused for host in preserved.values())
         ps = ProcSpec(s.proc, identity, s, "", "127.0.0.1", start_paused=True)
