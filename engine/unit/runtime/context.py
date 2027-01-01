@@ -184,8 +184,9 @@ class UnitContext:
         return value
 
     def retire(self, name: str, close: Callable[[], None], kind: ResourceKind) -> None:
-        """A generation-private resource, released in dependency order after a decision."""
-        self.retain(name, object(), lambda: close, lambda fn: fn(), kind=kind)
+        """A generation-private resource, released in dependency order on reclamation or decision."""
+        self._check_live()
+        self._record(f"retire({name})", self._rt.resources.retire(self.instance, name, close, kind))
 
     @property
     def code_revision(self) -> int:

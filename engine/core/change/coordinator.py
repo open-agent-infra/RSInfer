@@ -439,8 +439,14 @@ class Coordinator:
             self._fault("after_execute")
         except _Abort as e:
             undo = await self._abort(run)
+            diags, seen = [*run.diags, *e.diags], list(e.diags)
+            for d in undo:
+                if d in seen:
+                    seen.remove(d)
+                else:
+                    diags.append(d)
             status = "failed" if self.recovery_required else "aborted"
-            return self._done(cid, self._result(status, cid, cs, None, run, [*run.diags, *e.diags, *undo], old=old))
+            return self._done(cid, self._result(status, cid, cs, None, run, diags, old=old))
         except _Vanish as e:
             return self._vanish(run, str(e))
         status, diags = await self._commit(run)
